@@ -13,9 +13,11 @@ import os
 from PIL import Image, ImageDraw
 
 OUT = "/root/workspace/mcp-gateway/app/src/main/res/drawable-nodpi"
-S = 144          # 交付尺寸 = 24dp @ xxxhdpi
+BASE = 144       # 几何坐标系（24dp 的设计网格）
+S = 288          # 交付像素：24dp 的 12 倍，任何密度下都够
+
 SS = 8           # 超采样倍数，保证圆角干净
-W, H = S * SS, S * SS
+W, H = BASE * SS, BASE * SS
 
 
 def sc(x, y):
