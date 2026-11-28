@@ -79,7 +79,7 @@ object UndoStore {
                 else -> Snapshot(null, true, "只读操作，无需快照")
             }
             "pkg_manage" -> snapshotPkg(ctx, op, args)
-            else -> Snapshot(null, false, "该工具未提供快照能力，执行后不可自动回滚")
+            else -> Snapshot(null, false, "该工具没有快照能力，执行后不可自动回滚")
         }
     }
 
@@ -145,6 +145,26 @@ object UndoStore {
                         if (op == "uninstall") put("data_loss", "应用与其数据将被删除，本工具没有 APK 备份")
                     }
                 }
+                "shell", "su_shell" -> buildJsonObject {
+                    put("operation", "执行任意 shell 命令（无快照能力）")
+                    put("cmd", args.stringOrNull("cmd").orEmpty())
+                    put("reversible", false)
+                    put("rollback_limitation", "任意命令可能删除/写入/清空任意数据，无法预先快照，执行后不可回滚")
+                }
+                "input" -> buildJsonObject {
+                    put("operation", "注入输入事件（无快照能力）")
+                    put("op", op)
+                    put("reversible", false)
+                    put("rollback_limitation", "点击/输入可能触发发送、支付、删除等不可逆业务动作")
+                }
+                "undo" -> if (op == "apply") {
+                    buildJsonObject {
+                        put("operation", "执行撤销（无二次撤销）")
+                        put("undo_id", args.stringOrNull("undo_id").orEmpty())
+                        put("reversible", false)
+                        put("rollback_limitation", "还原本身不会再生成撤销点：撤销一次删除后，被恢复的数据无法再次撤销")
+                    }
+                } else null
                 else -> null
             }
         } catch (t: Throwable) {
@@ -210,9 +230,16 @@ object UndoStore {
             return Snapshot(null, true, "目标不存在，无需快照")
         }
         if (file.isDirectory) {
+            // 目录不能整体快照：递归统计体积，一律标不可回滚，别给审阅者虚假承诺
+            val bytes = runCatching { dirSizeBytes(ctx, path) }.getOrDefault(0L)
+            val tooBig = bytes > MAX_BACKUP_BYTES
             val id = newId()
-            writeMeta(ctx, Meta(id, "file", "delete", path, "dir", false, now(), "目录删除无法自动恢复", extra))
-            return Snapshot(id, false, "空目录删除不可自动回滚")
+            writeMeta(
+                ctx,
+                Meta(id, "file", "delete", path, "dir", false, now(),
+                    "目录删除不可恢复（当前体积 ${bytes} 字节${if (tooBig) "，超过备份上限" else ""}）", extra),
+            )
+            return Snapshot(id, false, "目录删除不可回滚（${bytes} 字节）")
         }
         if (file.length() > MAX_BACKUP_BYTES) {
             val id = newId()
@@ -296,6 +323,16 @@ object UndoStore {
                     "该包管理操作未提供回滚路径", extra))
                 Snapshot(id, false, "不可回滚")
             }
+        }
+    }
+
+    /** 执行失败时丢弃预留的快照，避免 undo list 被失败操作污染。 */
+    fun discard(ctx: ToolContext, snapshot: Snapshot) {
+        val id = snapshot.undoId ?: return
+        try {
+            File(root(ctx), id).deleteRecursively()
+        } catch (t: Throwable) {
+            // 清理失败不影响主流程
         }
     }
 
@@ -429,6 +466,15 @@ object UndoStore {
                 .take(alive.size - MAX_ENTRIES)
                 .forEach { it.first.deleteRecursively() }
         }
+    }
+
+    /** 目录递归体积（du -sk），失败返回 0。 */
+    private suspend fun dirSizeBytes(ctx: ToolContext, path: String): Long = try {
+        val r = ctx.shell.run("du -sk '$path' 2>/dev/null", 10_000)
+        val kb = r.stdout.trim().split(Regex("\\s+")).firstOrNull()?.toLongOrNull() ?: 0L
+        kb * 1024
+    } catch (t: Throwable) {
+        0L
     }
 
     private fun sha256(file: File): String = try {

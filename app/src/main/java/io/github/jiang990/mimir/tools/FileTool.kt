@@ -1,36 +1,46 @@
 package io.github.jiang990.mimir.tools
 
 import android.util.Base64
-import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
+import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.privilege.ShellResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
-import java.io.File
-import java.io.RandomAccessFile
 
 /**
- * `file`（dev / dangerous）——读写/列目录/stat/删除，纯 Kotlin I/O（不起 shell）。
+ * `file`（dev / sensitive）——文件读写，**走特权通道**。
  *
- * `read` 单次上限 64 KiB（design.md §6.3）；`write` 先写 `.tmp` 再 rename，
- * 避免中途失败留下半个文件。v1 不做路径沙箱，改为每次调用记一条审计日志。
+ * 关键点：read/write/list/stat/delete 全部通过 shell 后端执行，与 `shell` 同一个身份（root 下就是 root）。
+ * 早期版本用 `java.io.File` 以应用 uid 执行，导致同一台机器上 `shell_ro` 是 uid 0、`file` 是 u0_aXXX，
+ * 审批面板承诺的「以特权身份执行」与实际不符——那是审批机制失效，不只是 bug。
+ *
+ * 错误码分开：`permission_denied` / `not_a_directory` / `not_found` / `protected_path`。
+ * 以前把 EACCES 归成「不是目录」，调用方会得出完全错误的结论。
  */
 object FileTool : MimirTool {
 
     override val name: String = "file"
     override val description: String =
-        "读写/列目录/stat/删除文件；read 单次上限 64 KiB，write 用 Base64 并原子落盘，无路径沙箱且每次调用记日志"
+        "文件操作（走特权通道，与 shell 同身份）：read/write/list/stat/delete。路径不存在、权限不足、" +
+            "目标不是目录会返回不同的错误码；删除系统关键目录会被 protected_path 拦下"
     override val pkg: ToolPackage = ToolPackage.DEV
-    override val risk: RiskLevel = RiskLevel.DANGEROUS
+    override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.FILE)
 
-    private const val MAX_READ_BYTES = 64 * 1024
+    private const val MAX_READ_BYTES = 1024 * 1024
+    private const val MAX_LIST = 2000
+
+    /** 删除这些路径必须先显式 force，避免一条命令清掉整机。 */
+    private val PROTECTED_PATHS = setOf(
+        "/", "/system", "/system_root", "/vendor", "/product", "/apex", "/data", "/data/adb",
+        "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt",
+    )
 
     override fun mutating(args: JsonObject): Boolean {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
@@ -39,8 +49,13 @@ object FileTool : MimirTool {
 
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
-        if (op == null) return "缺少参数 op（read|write|list|stat|delete）"
-        if (op !in setOf("read","write","list","stat","delete")) return "op 非法：$op（可选 read|write|list|stat|delete）"
+            ?: return "缺少参数 op（read|write|list|stat|delete）"
+        if (op !in setOf("read", "write", "list", "stat", "delete")) {
+            return "op 非法：$op（可选 read|write|list|stat|delete）"
+        }
+        val path = args.stringOrNull("path")?.trim()
+        if (path.isNullOrBlank()) return "缺少参数 path"
+        if (op == "write" && args.stringOrNull("data_b64") == null) return "write 需要参数 data_b64"
         return null
     }
 
@@ -50,172 +65,256 @@ object FileTool : MimirTool {
             putJsonObject("op") {
                 put("type", "string")
                 put("enum", buildJsonArray {
-                    listOf("read", "write", "list", "stat", "delete").forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    listOf("read", "write", "list", "stat", "delete").forEach {
+                        add(kotlinx.serialization.json.JsonPrimitive(it))
+                    }
                 })
-                put("description", "read=读一段 / write=原子写 / list=列目录 / stat=元信息 / delete=删除文件或空目录")
+                put("description", "read/write/list/stat/delete")
             }
             putJsonObject("path") {
                 put("type", "string")
-                put("description", "绝对路径（v1 不做沙箱）")
+                put("description", "绝对路径")
             }
             putJsonObject("data_b64") {
                 put("type", "string")
-                put("description", "write 必填：文件内容的 Base64 编码")
+                put("description", "write 必填：内容（Base64）")
             }
             putJsonObject("offset") {
                 put("type", "integer")
-                put("description", "read 起始偏移字节，默认 0")
-                put("minimum", 0)
-                put("default", 0)
+                put("description", "read 起始字节，默认 0")
             }
             putJsonObject("limit") {
                 put("type", "integer")
-                put("description", "read 本次最多读多少字节，默认 65536，上限 65536")
-                put("minimum", 1)
-                put("maximum", MAX_READ_BYTES)
-                put("default", MAX_READ_BYTES)
+                put("description", "read 最多读取字节，默认 1 MiB")
+            }
+            putJsonObject("force") {
+                put("type", "boolean")
+                put("description", "delete 时允许删除系统关键路径（/system、/data/adb 等），默认 false")
             }
         }
-        put("required", buildJsonArray { listOf("op", "path").forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
     }
+
+    private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
-        if (op.isNullOrBlank()) return@withContext ToolResult.error("缺少参数 op（read|write|list|stat|delete）")
+            ?: return@withContext ToolResult.error("缺少参数 op")
         val pathText = args.stringOrNull("path")?.trim()
         if (pathText.isNullOrBlank()) return@withContext ToolResult.error("缺少参数 path")
-
-        val target = File(pathText)
-        // v1 无沙箱：每次调用留一条审计记录（谁、什么操作、哪个路径）。
         LogBus.info("file op=$op path=$pathText", tool = name)
 
-        try {
-            when (op) {
-                "read" -> read(target, args)
-                "write" -> write(target, args)
-                "list" -> list(target)
-                "stat" -> stat(target)
-                "delete" -> delete(target)
-                else -> ToolResult.error("不支持的 op：$op（可选 read|write|list|stat|delete）")
-            }
-        } catch (t: Throwable) {
-            ToolResult.error(
-                buildJsonObject {
-                    put("error", "$op 失败")
-                    put("path", pathText)
-                    put("detail", t.message ?: t.javaClass.simpleName)
-                }.toString(),
-            )
+        when (op) {
+            "read" -> read(ctx, pathText, args)
+            "write" -> write(ctx, pathText, args)
+            "list" -> list(ctx, pathText)
+            "stat" -> stat(ctx, pathText)
+            "delete" -> delete(ctx, pathText, args)
+            else -> ToolResult.error("不支持的 op：$op（可选 read|write|list|stat|delete）")
         }
     }
 
-    private fun read(file: File, args: JsonObject): ToolResult {
-        if (!file.exists()) return ToolResult.error("path 不存在：${file.absolutePath}")
-        if (file.isDirectory) return ToolResult.error("path 是目录，read 只支持文件：${file.absolutePath}")
+    // ---- 身份与错误归类 ----
 
-        val offset = (args.intOrNull("offset") ?: 0).coerceAtLeast(0)
-        val limit = (args.intOrNull("limit") ?: MAX_READ_BYTES).coerceIn(1, MAX_READ_BYTES)
-        val total = file.length()
-        val start = offset.toLong().coerceAtMost(total)
-        val want = minOf(limit.toLong(), total - start)
-        val data = ByteArray(want.toInt())
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(start)
-            raf.readFully(data)
+    private suspend fun whoami(ctx: ToolContext): String {
+        val r = ctx.shell.run("id", 3_000)
+        return r.stdout.trim().ifBlank { "unknown" }
+    }
+
+    /** 把 shell 的失败翻译成稳定错误码，不再把 EACCES 说成「不是目录」。 */
+    private fun failure(op: String, path: String, r: ShellResult, identity: String): ToolResult {
+        val err = (r.stderr + "\n" + r.stdout).trim()
+        val lower = err.lowercase()
+        val (code, msg) = when {
+            lower.contains("permission denied") || lower.contains("eacces") || lower.contains("operation not permitted") ->
+                "permission_denied" to "权限不足：当前执行身份无权访问该路径"
+            lower.contains("not a directory") -> "not_a_directory" to "路径不是目录"
+            lower.contains("no such file") || lower.contains("not found") -> "not_found" to "路径不存在"
+            lower.contains("is a directory") -> "is_a_directory" to "路径是目录"
+            lower.contains("read-only file system") -> "read_only_fs" to "文件系统只读"
+            r.timedOut -> "timeout" to "命令超时"
+            r.busy -> "busy" to "shell 通道被占用，命令未执行"
+            else -> "command_failed" to "命令执行失败"
         }
-        return ToolResult.ok(
+        return ToolResult.error(
             buildJsonObject {
-                put("path", file.absolutePath)
-                put("offset", start)
-                put("bytes_total", total)
-                put("data_b64", Base64.encodeToString(data, Base64.NO_WRAP))
-                put("truncated", start + want < total)
+                put("code", code)
+                put("op", op)
+                put("path", path)
+                put("error", msg)
+                put("identity", identity)
+                put("exit_code", r.exitCode)
+                put("detail", err.take(400))
             }.toString(),
         )
     }
 
-    private fun write(file: File, args: JsonObject): ToolResult {
-        val dataB64 = args.stringOrNull("data_b64")
-            ?: return ToolResult.error("write 需要参数 data_b64")
+    // ---- 各操作 ----
+
+    private suspend fun stat(ctx: ToolContext, path: String): ToolResult {
+        val identity = whoami(ctx)
+        val r = ctx.shell.run("stat -c '%s|%Y|%F' ${quote(path)} 2>&1", 8_000)
+        if (r.exitCode != 0 || r.stdout.isBlank()) return failure("stat", path, r, identity)
+        val parts = r.stdout.trim().split('|')
+        val size = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+        val mtime = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+        val kind = parts.getOrNull(2).orEmpty()
+        val isDir = kind.contains("directory")
+        return ToolResult.ok(
+            buildJsonObject {
+                put("path", path)
+                put("size", if (isDir) 0L else size)
+                put("mtime", mtime * 1000)
+                put("is_dir", isDir)
+                put("kind", kind)
+                put("identity", identity)
+            }.toString(),
+        )
+    }
+
+    private suspend fun read(ctx: ToolContext, path: String, args: JsonObject): ToolResult {
+        val identity = whoami(ctx)
+        val offset = (args.intOrNull("offset") ?: 0).coerceAtLeast(0)
+        val limit = (args.intOrNull("limit") ?: MAX_READ_BYTES).coerceIn(1, MAX_READ_BYTES)
+
+        val st = ctx.shell.run("stat -c '%s|%F' ${quote(path)} 2>&1", 8_000)
+        if (st.exitCode != 0 || st.stdout.isBlank()) return failure("read", path, st, identity)
+        val stParts = st.stdout.trim().split('|')
+        if (stParts.getOrNull(1).orEmpty().contains("directory")) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "is_a_directory")
+                    put("path", path)
+                    put("error", "目标是目录，read 只能读文件；查看内容请用 op=list")
+                    put("identity", identity)
+                }.toString(),
+            )
+        }
+        val total = stParts.getOrNull(0)?.toLongOrNull() ?: 0L
+        val start = offset.toLong().coerceAtMost(total)
+        val want = minOf(limit.toLong(), total - start)
+        val cmd = "tail -c +${start + 1} ${quote(path)} 2>/dev/null | head -c $want | base64 -w0"
+        val r = ctx.shell.run(cmd, 20_000)
+        if (r.timedOut || r.busy) return failure("read", path, r, identity)
+        val b64 = r.stdout.trim()
+        return ToolResult.ok(
+            buildJsonObject {
+                put("path", path)
+                put("offset", start)
+                put("bytes_total", total)
+                put("data_b64", b64)
+                put("truncated", start + want < total)
+                put("identity", identity)
+            }.toString(),
+        )
+    }
+
+    private suspend fun write(ctx: ToolContext, path: String, args: JsonObject): ToolResult {
+        val identity = whoami(ctx)
+        val dataB64 = args.stringOrNull("data_b64") ?: return ToolResult.error("write 需要参数 data_b64")
         val bytes = try {
             Base64.decode(dataB64, Base64.DEFAULT)
         } catch (e: IllegalArgumentException) {
             return ToolResult.error("data_b64 不是合法的 Base64：${e.message ?: "解码失败"}")
         }
-        if (file.isDirectory) return ToolResult.error("path 是目录：${file.absolutePath}")
-
-        val parent = file.parentFile
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            return ToolResult.error("无法创建父目录：${parent.absolutePath}")
+        val parent = path.substringBeforeLast('/', "")
+        val cmd = buildString {
+            if (parent.isNotEmpty()) append("mkdir -p ${quote(parent)} 2>/dev/null; ")
+            append("printf '%s' ${quote(bytes.joinToString("") { "%02x".format(it) })} | xxd -r -p > ${quote(path)} 2>&1")
         }
-        // 先写同目录 .tmp 再 rename，保证目标文件要么是旧内容、要么是完整新内容。
-        val tmp = File(parent ?: File("."), file.name + ".tmp")
-        tmp.writeBytes(bytes)
-        if (!tmp.renameTo(file)) {
-            // 某些实现 rename 不覆盖已存在文件：删掉目标再试一次。
-            file.delete()
-            if (!tmp.renameTo(file)) {
-                tmp.delete()
-                return ToolResult.error("写入失败：无法把临时文件重命名到 ${file.absolutePath}")
-            }
+        val r = ctx.shell.run(cmd, 20_000)
+        if (r.exitCode != 0 || !r.stderr.isBlank()) return failure("write", path, r, identity)
+        val verify = ctx.shell.run("stat -c '%s' ${quote(path)} 2>&1", 5_000)
+        val written = verify.stdout.trim().toLongOrNull() ?: -1L
+        if (written != bytes.size.toLong()) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "write_incomplete")
+                    put("path", path)
+                    put("expected_bytes", bytes.size)
+                    put("actual_bytes", written)
+                    put("identity", identity)
+                }.toString(),
+            )
         }
         return ToolResult.ok(
             buildJsonObject {
-                put("path", file.absolutePath)
+                put("path", path)
                 put("bytes", bytes.size)
+                put("identity", identity)
             }.toString(),
         )
     }
 
-    private fun list(dir: File): ToolResult {
-        if (!dir.exists()) return ToolResult.error("path 不存在：${dir.absolutePath}")
-        if (!dir.isDirectory) return ToolResult.error("path 不是目录：${dir.absolutePath}")
-        val children = dir.listFiles()
-            ?: return ToolResult.error("目录不可读：${dir.absolutePath}")
-        val entries = children.sortedBy { it.name }.take(2000)
-        return ToolResult.ok(
+    private suspend fun list(ctx: ToolContext, dir: String): ToolResult {
+        val identity = whoami(ctx)
+        val st = ctx.shell.run("stat -c '%F' ${quote(dir)} 2>&1", 8_000)
+        val kind = st.stdout.trim()
+        if (st.exitCode != 0 || kind.isBlank()) return failure("list", dir, st, identity)
+        if (!kind.contains("directory")) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "not_a_directory")
+                    put("path", dir)
+                    put("error", "路径存在但不是目录（类型：$kind）")
+                    put("identity", identity)
+                }.toString(),
+            )
+        }
+        val r = ctx.shell.run(
+            "find ${quote(dir)} -maxdepth 1 -mindepth 1 -exec stat -c '%n|%s|%Y|%F' {} + 2>&1",
+            20_000,
+        )
+        if (r.exitCode != 0 && r.stdout.isBlank()) return failure("list", dir, r, identity)
+        val entries = r.stdout.lines().mapNotNull { line ->
+            val parts = line.split('|')
+            if (parts.size < 4) return@mapNotNull null
             buildJsonObject {
-                put("path", dir.absolutePath)
-                put("entries", buildJsonArray {
-                    entries.forEach { child ->
-                        add(buildJsonObject {
-                            put("name", child.name)
-                            put("type", if (child.isDirectory) "dir" else "file")
-                            put("size", child.length())
-                            put("mtime", child.lastModified())
-                        })
-                    }
-                })
-                put("count", children.size)
-            }.toString(),
-        )
-    }
-
-    private fun stat(file: File): ToolResult {
-        if (!file.exists()) return ToolResult.error("path 不存在：${file.absolutePath}")
-        return ToolResult.ok(
-            buildJsonObject {
-                put("path", file.absolutePath)
-                put("size", if (file.isDirectory) 0L else file.length())
-                put("mtime", file.lastModified())
-                put("is_dir", file.isDirectory)
-            }.toString(),
-        )
-    }
-
-    private fun delete(file: File): ToolResult {
-        if (!file.exists()) return ToolResult.error("path 不存在：${file.absolutePath}")
-        if (file.isDirectory) {
-            val children = file.listFiles()
-            if (children == null || children.isNotEmpty()) {
-                return ToolResult.error("目录非空，拒绝删除：${file.absolutePath}（最多支持空目录）")
+                put("name", parts[0].substringAfterLast('/'))
+                put("path", parts[0])
+                put("type", if (parts[3].contains("directory")) "dir" else "file")
+                put("size", parts[1].toLongOrNull() ?: 0L)
+                put("mtime", (parts[2].toLongOrNull() ?: 0L) * 1000)
             }
         }
-        if (!file.delete()) return ToolResult.error("删除失败：${file.absolutePath}")
+        val shown = entries.take(MAX_LIST)
         return ToolResult.ok(
             buildJsonObject {
-                put("path", file.absolutePath)
+                put("path", dir)
+                put("entries", buildJsonArray { shown.forEach { add(it) } })
+                put("returned", shown.size)
+                put("total", entries.size)
+                put("truncated", shown.size < entries.size)
+                put("identity", identity)
+            }.toString(),
+        )
+    }
+
+    private suspend fun delete(ctx: ToolContext, path: String, args: JsonObject): ToolResult {
+        val identity = whoami(ctx)
+        val normalized = path.trimEnd('/').ifEmpty { "/" }
+        if (normalized in PROTECTED_PATHS && args.stringOrNull("force")?.toBoolean() != true) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "protected_path")
+                    put("path", path)
+                    put("error", "这是系统关键路径，已拦截；确实要删请显式传 force:true")
+                    put("identity", identity)
+                }.toString(),
+            )
+        }
+        val st = ctx.shell.run("stat -c '%F' ${quote(path)} 2>&1", 8_000)
+        if (st.exitCode != 0 || st.stdout.isBlank()) return failure("delete", path, st, identity)
+        val isDir = st.stdout.contains("directory")
+        val cmd = if (isDir) "rmdir ${quote(path)} 2>&1" else "rm -f ${quote(path)} 2>&1"
+        val r = ctx.shell.run(cmd, 20_000)
+        if (r.exitCode != 0 || r.stderr.isNotBlank()) return failure("delete", path, r, identity)
+        return ToolResult.ok(
+            buildJsonObject {
+                put("path", path)
                 put("deleted", true)
+                put("was_dir", isDir)
+                put("identity", identity)
             }.toString(),
         )
     }

@@ -67,7 +67,8 @@ object NetTool : MimirTool {
             "routes" -> routes(ctx)
             "dns" -> dns(ctx)
             "conns" -> conns(ctx)
-            else -> ToolResult.error("参数 target 非法：$target，可选 links|routes|dns|conns")
+            "ifaces", "interfaces", "ifconfig" -> links(ctx)
+            else -> ToolResult.error("参数 target 非法：$target，可选 links|routes|dns|conns（网卡信息用 links）")
         }
     }
 

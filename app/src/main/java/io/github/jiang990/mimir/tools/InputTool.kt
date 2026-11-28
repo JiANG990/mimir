@@ -35,6 +35,16 @@ object InputTool : MimirTool {
         if (op !in setOf("tap", "swipe", "text", "key")) {
             return "op 非法：$op（可选 tap|swipe|text|key）"
         }
+        // 只校验枚举是不够的：op 对应的必填参数缺了，签发的令牌就是一张空头支票
+        fun num(k: String): Int? = args.intOrNull(k)
+        when (op) {
+            "tap" -> if (num("x") == null || num("y") == null) return "op=tap 需要参数 x 与 y"
+            "swipe" -> if (num("x") == null || num("y") == null || num("x2") == null || num("y2") == null) {
+                return "op=swipe 需要参数 x、y、x2、y2"
+            }
+            "text" -> if (args.stringOrNull("text").isNullOrBlank()) return "op=text 需要参数 text（非空）"
+            "key" -> if (num("keyevent") == null) return "op=key 需要参数 keyevent（整数，如 3=HOME）"
+        }
         return null
     }
 
@@ -90,6 +100,23 @@ object InputTool : MimirTool {
         put("required", buildJsonArray { add(JsonPrimitive("op")) })
     }
 
+    /** 屏幕逻辑尺寸（wm size 的 Override/Physical size），失败返回 null。 */
+    private suspend fun screenSize(ctx: ToolContext): Pair<Int, Int>? {
+        val r = ctx.shell.run("wm size 2>/dev/null", 5_000)
+        val m = Regex("""(\d+)x(\d+)""").findAll(r.stdout).lastOrNull() ?: return null
+        return m.groupValues[1].toIntOrNull()?.let { w ->
+            m.groupValues[2].toIntOrNull()?.let { h -> w to h }
+        }
+    }
+
+    private suspend fun checkBounds(ctx: ToolContext, vararg points: Pair<Int, Int>): String? {
+        val (w, h) = screenSize(ctx) ?: return null
+        points.forEach { (x, y) ->
+            if (x < 0 || y < 0 || x > w || y > h) return "坐标 ($x,$y) 超出屏幕范围 ${w}x$h"
+        }
+        return null
+    }
+
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
             ?: return ToolResult.error("缺少参数 op")
@@ -100,6 +127,7 @@ object InputTool : MimirTool {
             "tap" -> {
                 val x = args.intOrNull("x") ?: return ToolResult.error("缺少参数 x")
                 val y = args.intOrNull("y") ?: return ToolResult.error("缺少参数 y")
+                checkBounds(ctx, x to y)?.let { return ToolResult.error(it) }
                 "input tap ${clampCoord(x)} ${clampCoord(y)}"
             }
             "swipe" -> {
@@ -107,6 +135,7 @@ object InputTool : MimirTool {
                 val y = args.intOrNull("y") ?: return ToolResult.error("缺少参数 y")
                 val x2 = args.intOrNull("x2") ?: return ToolResult.error("缺少参数 x2")
                 val y2 = args.intOrNull("y2") ?: return ToolResult.error("缺少参数 y2")
+                checkBounds(ctx, x to y, x2 to y2)?.let { return ToolResult.error(it) }
                 val duration = (args.intOrNull("duration_ms") ?: DEFAULT_DURATION_MS)
                     .coerceIn(1, MAX_DURATION_MS)
                 "input swipe ${clampCoord(x)} ${clampCoord(y)} " +

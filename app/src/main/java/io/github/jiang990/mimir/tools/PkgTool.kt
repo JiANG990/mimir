@@ -55,6 +55,21 @@ object PkgTool : MimirTool {
         if (op !in setOf("install", "uninstall", "stop", "disable", "enable")) {
             return "op 非法：$op（可选 install|uninstall|stop|disable|enable）"
         }
+        when (op) {
+            "install" -> {
+                val apk = args.stringOrNull("apk_path")?.trim()
+                val url = args.stringOrNull("url")?.trim()
+                if (apk.isNullOrBlank() && url.isNullOrBlank()) {
+                    return "op=install 需要 apk_path 或 url"
+                }
+                if (!apk.isNullOrBlank() && !java.io.File(apk).exists()) {
+                    return "APK 不存在：$apk（未签发批准令牌）"
+                }
+            }
+            else -> {
+                if (args.stringOrNull("package").isNullOrBlank()) return "op=$op 需要参数 package"
+            }
+        }
         return null
     }
 

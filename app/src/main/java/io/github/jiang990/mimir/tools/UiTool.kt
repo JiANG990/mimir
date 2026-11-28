@@ -41,6 +41,7 @@ object UiTool : MimirTool {
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        redact = args.stringOrNull("redact")?.toBoolean() ?: true
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（目前只支持 dump）")
         if (op != "dump") return ToolResult.error("不支持的 op：$op（目前只支持 dump）")
@@ -77,8 +78,14 @@ object UiTool : MimirTool {
         )
     }
 
+    /** 状态栏/通知栏里的原文（日期、运营商、通知内容）默认打码，隐私不再是默认泄漏。 */
+    private fun redactSystemUi(raw: String): String =
+        Regex("""(<node[^>]*package="com\.android\.systemui"[^>]*?text=")([^"]*)(")""")
+            .replace(raw) { m -> m.groupValues[1] + "[redacted]" + m.groupValues[3] }
+
     /** 去掉标签之间的换行/缩进，把连续空白压成一个空格，再按 64 KiB 截断。 */
-    private fun compress(path: String, raw: String): String {
+    private fun compress(path: String, rawInput: String): String {
+        val raw = if (redact) redactSystemUi(rawInput) else rawInput
         val compact = raw
             .replace(Regex(">\\s+<"), "><")
             .replace(Regex("\\s+"), " ")
@@ -91,8 +98,12 @@ object UiTool : MimirTool {
             put("xml", text)
             put("bytes", bytes.size)
             put("truncated", truncated)
+            put("redacted_system_ui", redact)
         }.toString()
     }
+
+    @Volatile
+    private var redact: Boolean = true
 
     private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 }

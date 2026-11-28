@@ -166,7 +166,8 @@ class ToolRegistry(
                     if (tool.mutating(args)) {
                         put(
                             "reversible",
-                            preview?.get("reversible")?.toString()?.toBooleanStrictOrNull() ?: true,
+                            // 快照/预览没给出可回滚证据时一律 false，绝不给绿色通行证
+                            preview?.get("reversible")?.toString()?.toBooleanStrictOrNull() ?: false,
                         )
                     }
                     put("arguments", args.toString())
@@ -223,7 +224,9 @@ class ToolRegistry(
         } catch (t: Throwable) {
             ToolResult.error("工具执行异常：${t.message ?: t.javaClass.simpleName}")
         }
-        val result = decorate(raw, snapshot)
+        // 失败的操作没有产生任何变更，撤销点必须丢弃，否则 undo list 会被空壳污染
+        if (raw.isError) UndoStore.discard(toolCtx, snapshot)
+        val result = decorate(raw, snapshot, failed = raw.isError)
         val elapsedMs = SystemClock.elapsedRealtime() - startedAt
 
         LogBus.add(
@@ -246,7 +249,7 @@ class ToolRegistry(
      * 只对 JSON 对象结果追加字段，非对象结果保持原样（避免破坏既有格式），
      * 快照信息仍然写在响应头式的固定字段里。
      */
-    private fun decorate(result: ToolResult, snapshot: UndoStore.Snapshot): ToolResult {
+    private fun decorate(result: ToolResult, snapshot: UndoStore.Snapshot, failed: Boolean): ToolResult {
         // 没有 undo_id 就是「没什么可撤销」，而不是「不可回滚」——
         // 给只读工具标 reversible:false 会让人以为查询改了设备状态。
         if (snapshot.undoId == null) return result
@@ -255,8 +258,8 @@ class ToolRegistry(
             val merged = buildJsonObject {
                 obj.entries.forEach { (k, v) -> put(k, v) }
                 snapshot.undoId?.let { put("undo_id", it) }
-                put("reversible", snapshot.reversible)
-                put("rollback_note", snapshot.note)
+                put("reversible", snapshot.reversible && !failed)
+                put("rollback_note", if (failed) "操作失败，未产生变更（撤销点已丢弃）" else snapshot.note)
             }
             ToolResult(merged.toString(), result.isError)
         } catch (t: Throwable) {

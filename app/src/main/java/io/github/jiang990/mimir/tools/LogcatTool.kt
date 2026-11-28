@@ -46,7 +46,7 @@ object LogcatTool : MimirTool {
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
-        val lines = (args.intOrNull("lines") ?: 200).coerceIn(1, 2000)
+        val lines = (args.intOrNull("lines") ?: 200).coerceIn(1, 5000)
         val pid = (args.intOrNull("pid") ?: 0).coerceAtLeast(0)
         val filter = args.stringOrNull("filter")?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -72,9 +72,36 @@ object LogcatTool : MimirTool {
                 .filter { it.contains(filter, ignoreCase = true) }
                 .joinToString("\n")
         }
-        val text = filtered.ifBlank {
-            if (filter == null) "（logcat 无输出）" else "（没有匹配 `$filter` 的日志行）"
+        if (filtered.isBlank()) {
+            return ToolResult.ok(
+                buildJsonObject {
+                    put("lines_returned", 0)
+                    put("truncated", false)
+                    put("log", if (filter == null) "（logcat 无输出）" else "（没有匹配 `$filter` 的日志行）")
+                }.toString(),
+            )
         }
+
+        // 以前直接返回纯文本，超限后既不声明也不落盘；现在与 net conns 同规格。
+        val allLines = filtered.lines()
+        val budget = MAX_TEXT_BYTES
+        val kept = StringBuilder()
+        var returned = 0
+        for (line in allLines) {
+            if (kept.length + line.length + 1 > budget) break
+            kept.append(line).append('\n')
+            returned++
+        }
+        val truncated = returned < allLines.size
+        val fullPath = if (truncated) spill(ctx, filtered) else null
+        val text = buildJsonObject {
+            put("lines_returned", returned)
+            put("total_lines", allLines.size)
+            put("truncated", truncated)
+            put("full_output_path", fullPath?.let { kotlinx.serialization.json.JsonPrimitive(it) }
+                ?: kotlinx.serialization.json.JsonNull)
+            put("log", kept.toString())
+        }.toString()
         return ToolResult.ok(text)
     }
 }
