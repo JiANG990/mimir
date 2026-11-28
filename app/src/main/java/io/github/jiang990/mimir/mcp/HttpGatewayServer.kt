@@ -200,17 +200,22 @@ class HttpGatewayServer(
         throw IllegalStateException(message)
     }
 
-    /** AF_INET 只接受 IPv4 地址；0.0.0.0 / 127.0.0.1 都是 IPv4 字面量。 */
-    private fun resolveBindAddress(): InetAddress {
+    /**
+     * 只接受 IPv4 监听地址（0.0.0.0 / 127.0.0.1）。
+     *
+     * 彩虹桥（sfa/mcp/McpServer.kt）用 `ServerSocket(port, 16, InetAddress.getByName(host))`
+     * 显式绑 IPv4。这里同样必须落到 AF_INET：一旦绑成 IPv6 通配 `::`，
+     * 外部 IPv4 客户端会走 v4-mapped 子连接，本机实测 SYN-ACK 被吞（SYN_RECV 卡住），
+     * 表现为「端口在听、accept 有日志、客户端却一直超时」。
+     */
+    private fun resolveBindAddress(): Inet4Address {
         val address = try {
-            InetAddress.getByName(host)
+            InetAddress.getByName(host.trim())
         } catch (t: Throwable) {
             failStart("【绑定失败】无法解析监听地址 $host：${errText(t)}")
         }
-        if (address is java.net.Inet6Address) {
-            LogBus.warn("监听地址 $host 解析为 IPv6（${address.hostAddress}）；AF_INET 监听需要 IPv4 地址")
-        }
-        return address
+        return address as? Inet4Address
+            ?: failStart("【绑定失败】监听地址 $host 解析为 ${address.hostAddress}（非 IPv4），AF_INET 监听需要 IPv4 地址")
     }
 
     /** 看门狗：accept 线程若意外退出（线程创建失败/OOM 等），自动重新拉起，避免「监听在但没人 accept」。 */
