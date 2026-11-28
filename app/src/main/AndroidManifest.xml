@@ -4,6 +4,12 @@
     <!-- 网络：HTTP 服务与局域网访问 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!--
+        Android 11+ 的包可见性限制：不声明这条，PackageManager 只能看到本应用自己，
+        pkg_list 会返回 count=1（旧版走 pm list 命令之所以能列全，是因为 shell 身份不受限）。
+        本应用不通过应用商店分发，需要如实列出设备上的包。
+    -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
     <!-- 前台服务（Android 14+ 必须声明 dataSync 类型并配套权限，否则后台会被冻结/崩溃） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
