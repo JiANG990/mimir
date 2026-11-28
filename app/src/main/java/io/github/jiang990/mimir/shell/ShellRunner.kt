@@ -4,10 +4,16 @@ import android.content.Context
 import io.github.jiang990.mimir.privilege.Cap
 import io.github.jiang990.mimir.privilege.PrivBackend
 import io.github.jiang990.mimir.privilege.ShellResult
-import kotlinx.coroutines.TimeoutCancellationException
+import android.os.SystemClock
+import io.github.jiang990.mimir.state.GatewayState
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -31,11 +37,35 @@ class ShellRunner(
 
     private val mutex = Mutex()
 
+    /**
+     * shell 工作线程：每次超时被放弃后整体换新，绝不把后续调用排在僵死线程后面。
+     *
+     * 为什么不能用 `withTimeout { backend.shell(...) }`：libsu 的 `exec()` 是阻塞且
+     * **不可中断**的，协程取消对它无效；旧实现里一次挂住的命令会永久持有 Mutex，
+     * 之后所有 shell 类工具全部排队，客户端表现为「全员超时」。
+     */
+    private val worker = AtomicReference(newWorker())
+
+    private val stuckWorkers = AtomicInteger(0)
+
+    private fun newWorker(): ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mimir-shell-worker").apply { isDaemon = true }
+    }
+
     suspend fun run(cmd: String, timeoutMs: Int = DEFAULT_TIMEOUT_MS, cwd: String? = null): ShellResult {
         val backend = backendProvider()
             ?: return ShellResult("", "当前没有可用的特权后端", -1, 0)
         if (Cap.SHELL !in backend.capabilities()) {
             return ShellResult("", "当前后端（${backend.level.label}）不支持 shell", -1, 0)
+        }
+        if (stuckWorkers.get() >= MAX_STUCK_WORKERS) {
+            return ShellResult(
+                "",
+                "已放弃 $MAX_STUCK_WORKERS 个卡住的 shell 线程，为避免资源耗尽暂时拒绝新的 shell 调用",
+                -1,
+                0,
+                busy = true,
+            )
         }
 
         val command = if (!cwd.isNullOrBlank() && cwd != "/") {
@@ -44,27 +74,46 @@ class ShellRunner(
             cmd
         }
 
-        return mutex.withLock {
-            try {
-                withTimeout(timeoutMs.toLong()) {
-                    backend.shell(command, timeoutMs)
-                }
-            } catch (e: TimeoutCancellationException) {
+        // 带超时的取锁：拿不到就立刻告诉调用方「通道忙」，而不是无限排队
+        val acquired = withTimeoutOrNull(ACQUIRE_TIMEOUT_MS) { mutex.lock() } != null
+        if (!acquired) {
+            return ShellResult("", "shell 通道忙：上一条命令仍在运行，请稍后重试", -1, 0, busy = true)
+        }
+        val startedAt = System.nanoTime()
+        try {
+            val executor = worker.get()
+            val future = executor.submit<ShellResult> {
+                // 工作线程里同步等待后端；这是唯一允许阻塞的地方
+                runBlocking { backend.shell(command, timeoutMs) }
+            }
+            return try {
+                future.get(timeoutMs.toLong() + HARD_TIMEOUT_GRACE_MS, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                // 放弃等待：换新 worker，旧线程留给它自己烂在那里（有上限），绝不 join
+                stuckWorkers.incrementAndGet()
+                worker.getAndSet(newWorker()).shutdown()
+                GatewayState.shellStuckCount.value = stuckWorkers.get()
+                GatewayState.lastShellStuckElapsedMs.value = SystemClock.elapsedRealtime()
+                val elapsed = (System.nanoTime() - startedAt) / 1_000_000
                 ShellResult(
                     stdout = "",
-                    stderr = "命令执行超时（${timeoutMs}ms）；进程可能仍在后台运行",
+                    stderr = "命令执行超时（${timeoutMs}ms）；已放弃等待，原命令可能仍在设备上运行",
                     exitCode = -1,
-                    elapsedMs = timeoutMs.toLong(),
+                    elapsedMs = elapsed,
                     timedOut = true,
                 )
             } catch (t: Throwable) {
+                val elapsed = (System.nanoTime() - startedAt) / 1_000_000
                 ShellResult(
                     stdout = "",
                     stderr = "命令执行异常：${t.message ?: t.javaClass.simpleName}",
                     exitCode = -1,
-                    elapsedMs = 0,
+                    elapsedMs = elapsed,
                 )
             }
+        } finally {
+            // 无论成败都立刻解锁：僵死线程不参与解锁，避免锁被永久占用
+            mutex.unlock()
         }
     }
 
@@ -73,6 +122,15 @@ class ShellRunner(
 
     companion object {
         const val DEFAULT_TIMEOUT_MS = 15_000
+
+        /** 等锁上限：拿不到就报「通道忙」，绝不排队。 */
+        private const val ACQUIRE_TIMEOUT_MS = 3_000L
+
+        /** 硬超时的额外宽限。 */
+        private const val HARD_TIMEOUT_GRACE_MS = 500L
+
+        /** 允许放弃的僵死线程上限，超限后拒绝新调用。 */
+        private const val MAX_STUCK_WORKERS = 8
         const val MAX_TIMEOUT_MS = 30_000
     }
 }

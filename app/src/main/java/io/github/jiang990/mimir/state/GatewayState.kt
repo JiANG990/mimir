@@ -59,6 +59,10 @@ object GatewayState {
     val lastFreezeGapMs = MutableStateFlow(-1L)
     val lastFreezeElapsedMs = MutableStateFlow(-1L)
 
+    /** 被放弃的僵死 shell 线程数：超时后原命令可能仍在跑，这里只统计「已不再等它」。 */
+    val shellStuckCount = MutableStateFlow(0)
+    val lastShellStuckElapsedMs = MutableStateFlow(-1L)
+
     fun reset() {
         running.value = false
         listenAddress.value = null
@@ -71,5 +75,7 @@ object GatewayState {
         listenStartedElapsedMs.value = -1L
         httpSelfCheck.value = null
         httpBindInfo.value = null
+        shellStuckCount.value = 0
+        lastShellStuckElapsedMs.value = -1L
     }
 }

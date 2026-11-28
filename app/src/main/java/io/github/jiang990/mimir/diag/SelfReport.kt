@@ -75,6 +75,12 @@ object SelfReport {
             limitations += "读不到内核监听表（SELinux 限制，属能力受限而非故障）：监听已用 getsockname 交叉确认"
         }
 
+        val stuckCount = GatewayState.shellStuckCount.value
+        if (stuckCount > 0) {
+            limitations += "已放弃 $stuckCount 个卡住的 shell 线程（超时后原命令可能仍在设备上运行）；" +
+                "网关不再等待它们，后续 shell 调用走新的工作线程"
+        }
+
         val freezeCount = GatewayState.freezeCount.value
         val lastFreezeMs = GatewayState.lastFreezeElapsedMs.value
         val freezeAgoSec = if (lastFreezeMs > 0) (nowMs - lastFreezeMs) / 1000 else null
@@ -110,6 +116,12 @@ object SelfReport {
                 put("lastAcceptAgoSeconds", lastAcceptAgoSec ?: -1)
                 put("connectionCount", GatewayState.connectionCount.value)
                 put("internalConnections", GatewayState.internalConnectionCount.value)
+                put("shellStuck", GatewayState.shellStuckCount.value)
+                put(
+                    "lastShellStuckAgoSeconds",
+                    GatewayState.lastShellStuckElapsedMs.value.takeIf { it > 0 }
+                        ?.let { (nowMs - it) / 1000 } ?: -1,
+                )
                 put("lastAcceptPeer", if (GatewayState.lastAcceptElapsedMs.value > 0) GatewayState.lastPeer.value ?: "" else "")
                 put("lastPeer", GatewayState.lastPeer.value ?: "")
                 put("httpSelfCheck", GatewayState.httpSelfCheck.value ?: "")

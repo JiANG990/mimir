@@ -46,6 +46,8 @@ data class ShellResult(
     val exitCode: Int,
     val elapsedMs: Long,
     val timedOut: Boolean = false,
+    /** 通道被占用（上一条命令仍卡在不可中断的调用里），本次没有执行 */
+    val busy: Boolean = false,
 )
 
 /**
