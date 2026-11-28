@@ -55,6 +55,7 @@ class HttpGatewayServer(
 
     private var acceptThread: Thread? = null
     private var selfCheckThread: Thread? = null
+    private var watchdogThread: Thread? = null
 
     private class HttpRequest(
         val method: String,
@@ -107,6 +108,7 @@ class HttpGatewayServer(
                 isDaemon = true
                 start()
             }
+            startWatchdog()
             runSelfCheck(actual)
         } catch (t: Throwable) {
             // 任何一步失败都不留 fd；注意不要清 httpSelfCheck，否则 failStart 的红字会被抹掉
@@ -169,6 +171,8 @@ class HttpGatewayServer(
         acceptThread = null
         selfCheckThread?.interrupt()
         selfCheckThread = null
+        watchdogThread?.interrupt()
+        watchdogThread = null
         if (fd != null) {
             closeQuietly(fd)
             LogBus.info("HTTP 服务已停止（fd=${fdNumber(fd)}）")
@@ -216,21 +220,56 @@ class HttpGatewayServer(
         return address
     }
 
+    /** 看门狗：accept 线程若意外退出（线程创建失败/OOM 等），自动重新拉起，避免「监听在但没人 accept」。 */
+    private fun startWatchdog() {
+        watchdogThread = Thread({
+            while (running) {
+                runCatching { Thread.sleep(2_000) }
+                if (!running) return@Thread
+                val current = acceptThread
+                if (current == null || !current.isAlive) {
+                    LogBus.error("accept 线程已退出，自动重启")
+                    acceptThread = Thread({ acceptLoop() }, "heimdall-http-accept").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+        }, "heimdall-http-watchdog").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun acceptLoop() {
+        // 防御性：accept 循环本身绝不能因任何异常退出，否则监听还在但没人 accept，
+        // backlog 塞满后客户端表现为「TCP 握手超时」（真机复现过）
         while (running) {
-            val fd = listenFd ?: return
-            val accepted = try {
+            try {
+                val fd = listenFd ?: return
                 // accept 的 peerAddress 只是出参占位；真正的 peer IP 用 getpeername 取
-                Os.accept(fd, InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                val accepted = try {
+                    Os.accept(fd, InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                } catch (t: Throwable) {
+                    if (!running) return
+                    LogBus.warn("accept 失败：${errText(t)}")
+                    runCatching { Thread.sleep(50) }
+                    continue
+                }
+                try {
+                    Thread({ handleConnection(accepted) }, "heimdall-http-conn").apply {
+                        isDaemon = true
+                        start()
+                    }
+                } catch (t: Throwable) {
+                    // 线程创建失败时不要丢 fd，更不能让异常冒泡出循环
+                    LogBus.error("创建连接线程失败：${errText(t)}")
+                    closeQuietly(accepted)
+                }
             } catch (t: Throwable) {
                 if (!running) return
-                LogBus.warn("accept 失败：${errText(t)}")
-                runCatching { Thread.sleep(50) }
-                continue
-            }
-            Thread({ handleConnection(accepted) }, "heimdall-http-conn").apply {
-                isDaemon = true
-                start()
+                LogBus.error("accept 循环异常（已恢复）：${errText(t)}")
+                runCatching { Thread.sleep(100) }
             }
         }
     }
@@ -243,7 +282,7 @@ class HttpGatewayServer(
                     fd,
                     OsConstants.SOL_SOCKET,
                     OsConstants.SO_RCVTIMEO,
-                    StructTimeval.fromMillis(15_000),
+                    StructTimeval.fromMillis(10_000),
                 )
             }
             // peer IP 一律取自 TCP 层，绝不读代理头
@@ -393,6 +432,12 @@ class HttpGatewayServer(
 
         // 先更新计数再写响应：initialize 建会话后状态页立即可见（respond 内部吞异常）
         GatewayState.sessionCount.value = sessions.count()
+        // 缺/失效 session：按 MCP 规范回 200 + JSON-RPC error，避免无 body 的 404 让客户端/状态机异常
+        if (result.status == 404 && result.body == null) {
+            val errorBody = """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Missing or invalid Mcp-Session-Id; call initialize first"}}"""
+            respond(output, 200, errorBody)
+            return
+        }
         val extra = result.newSessionId
             ?.let { listOf(JsonRpc.SESSION_HEADER to it) }
             ?: emptyList()

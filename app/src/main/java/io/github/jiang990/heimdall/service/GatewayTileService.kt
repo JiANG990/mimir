@@ -50,7 +50,7 @@ class GatewayTileService : TileService() {
         val tile = qsTile ?: return
         val running = GatewayState.running.value
         tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "守桥人"
+        tile.label = "Heimdall"
         // 运行/停止用两张图（系统会统一着色，单色图看不出开关）
         tile.icon = Icon.createWithResource(
             this,

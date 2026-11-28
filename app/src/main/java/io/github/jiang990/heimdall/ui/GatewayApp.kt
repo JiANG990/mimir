@@ -34,7 +34,7 @@ fun GatewayApp() {
                 .navigationBarsPadding(),
         ) {
             Text(
-                text = "Heimdall（守桥人）",
+                text = "Heimdall",
                 style = MaterialTheme.typography.headlineSmall,
                 modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp),
             )
