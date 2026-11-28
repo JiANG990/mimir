@@ -15,40 +15,51 @@ import io.github.jiang990.mimir.state.GatewayState
  *
  * 磁贴状态不另存布尔值，一律读 [GatewayState.running]（与服务、状态页同源）；
  * 网关状态变化时由 [GatewayService] 调用 [refresh] 主动刷新。
+ *
+ * 点击时先乐观置位再真正启停：服务启动是异步的（startForeground + 建监听），
+ * 而 SystemUI 在 onClick 返回后才有一帧能重绘。之前读 GatewayState 就画，
+ * 那一刻还是旧值，图标不会变，必须重新下拉控制中心才看到新状态。
  */
 class GatewayTileService : TileService() {
 
+    /** 用户刚点了之后的目标状态；null 表示没有待确认的点击。 */
+    @Volatile
+    private var pendingRunning: Boolean? = null
+
     override fun onStartListening() {
         super.onStartListening()
-        updateTile()
+        pendingRunning = null
+        paint(GatewayState.running.value)
     }
 
     override fun onClick() {
         super.onClick()
+        val target = !GatewayState.running.value
+        pendingRunning = target
+        // 先画：不管服务多久起来，用户点下去立刻看到状态变化
+        paint(target)
+
         val action = {
-            val running = GatewayState.running.value
-            if (running) {
-                LogBus.info("磁贴：停止网关")
-                GatewayService.stop(this)
-            } else {
+            if (target) {
                 LogBus.info("磁贴：启动网关")
                 // 幂等：GatewayService.ensureStarted 对重复启动有 startJob 保护
                 GatewayService.start(this)
+            } else {
+                LogBus.info("磁贴：停止网关")
+                GatewayService.stop(this)
             }
-            updateTile()
         }
         // 只有锁屏时才需要先解锁；否则直接执行，避免无谓的系统解锁弹窗
         val keyguard = getSystemService(KeyguardManager::class.java)
         if (keyguard?.isKeyguardLocked == true) {
-            unlockAndRun { action() }
+            unlockAndRun { runCatching(action) }
         } else {
-            action()
+            runCatching(action)
         }
     }
 
-    private fun updateTile() {
+    private fun paint(running: Boolean) {
         val tile = qsTile ?: return
-        val running = GatewayState.running.value
         tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = getString(R.string.app_name)
         // 运行/停止用两张图（系统会统一着色，单色图看不出开关）
