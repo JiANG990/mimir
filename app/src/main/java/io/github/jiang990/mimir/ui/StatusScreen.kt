@@ -35,6 +35,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import io.github.jiang990.mimir.settings.GatewaySettings
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Collections
 import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.privilege.BackendManager
 import io.github.jiang990.mimir.privilege.BackendMode
@@ -42,7 +46,6 @@ import io.github.jiang990.mimir.privilege.RootState
 import io.github.jiang990.mimir.privilege.ShizukuBackend
 import io.github.jiang990.mimir.privilege.ShizukuState
 import io.github.jiang990.mimir.service.GatewayService
-import io.github.jiang990.mimir.settings.GatewaySettings
 import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.coroutines.launch
 
@@ -57,14 +60,12 @@ fun StatusScreen() {
     val scope = rememberCoroutineScope()
 
     val running by GatewayState.running.collectAsState()
-    val address by GatewayState.listenAddress.collectAsState()
     val backend by GatewayState.backendLabel.collectAsState()
     val backendDetail by GatewayState.backendDetail.collectAsState()
     val sessionCount by GatewayState.sessionCount.collectAsState()
     val callCount by GatewayState.callCount.collectAsState()
     val lastError by GatewayState.lastError.collectAsState()
     val httpSelfCheck by GatewayState.httpSelfCheck.collectAsState()
-    val httpBindInfo by GatewayState.httpBindInfo.collectAsState()
 
     // UI 与服务共用同一个 BackendManager，服务未运行时也能主动请求授权
     val manager = remember { BackendManager.get(context) }
@@ -117,9 +118,19 @@ fun StatusScreen() {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("运行指标", style = MaterialTheme.typography.titleMedium)
                 HorizontalDivider()
-                MetricRow("监听地址", address ?: "未运行")
+                MetricRow("监听地址", bindAddressText(running, settings.bindLan, settings.port))
+                MetricRow("可用地址", usableAddresses(running, settings.bindLan, settings.port))
                 MetricRow("当前后端", if (backendDetail.isBlank()) backend else "$backend（$backendDetail）")
-                MetricRow("实际监听", httpBindInfo ?: "未运行")
+                val listen = listenStatus(httpSelfCheck, running, settings.port)
+                MetricRow(
+                    "实际监听",
+                    listen.text,
+                    when {
+                        listen.error == true -> MaterialTheme.colorScheme.error
+                        listen.error == false -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
                 MetricRow("已连接会话", sessionCount.toString())
                 MetricRow("本次调用", callCount.toString())
             }
@@ -276,16 +287,6 @@ fun StatusScreen() {
             }
         }
 
-        httpSelfCheck?.let { message ->
-            // 成功时该行是「AF_INET 实际监听 …（自检通过）」；失败文案以【开头，才用红字
-            val failed = message.startsWith("【")
-            Text(
-                text = if (failed) "监听异常：$message" else message,
-                color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-
         lastError?.let { message ->
             Text(
                 text = "最近错误：$message",
@@ -294,7 +295,7 @@ fun StatusScreen() {
             )
         }
 
-        if (running && address?.startsWith("0.0.0.0") == true) {
+        if (running && settings.bindLan) {
             Text(
                 text = "当前按局域网监听，但未探测到本机局域网 IP；请确认已连接 WiFi。",
                 color = MaterialTheme.colorScheme.error,
@@ -355,7 +356,7 @@ private fun statusColor(state: ShizukuState?): Color = when (state) {
 }
 
 @Composable
-private fun MetricRow(label: String, value: String) {
+private fun MetricRow(label: String, value: String, valueColor: Color? = null) {
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = label,
@@ -363,6 +364,52 @@ private fun MetricRow(label: String, value: String) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.width(96.dp),
         )
-        Text(text = value, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = valueColor ?: MaterialTheme.colorScheme.onSurface,
+        )
     }
+}
+
+/** 真实绑定地址：局域网模式绑 0.0.0.0，本机模式绑 127.0.0.1。 */
+private fun bindAddressText(running: Boolean, bindLan: Boolean, port: Int): String = when {
+    !running -> "未运行"
+    bindLan -> "0.0.0.0:$port"
+    else -> "127.0.0.1:$port"
+}
+
+/** 对外可连地址：列出所有非回环 IPv4 网卡地址；局域网未开启时只有回环。 */
+private fun usableAddresses(running: Boolean, bindLan: Boolean, port: Int): String {
+    if (!running) return "未运行"
+    if (!bindLan) return "127.0.0.1:$port"
+    val addresses = runCatching {
+        Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { Collections.list(it.inetAddresses).asSequence() }
+            .filterIsInstance<Inet4Address>()
+            .mapNotNull { it.hostAddress }
+            .filterNot { it.startsWith("169.254.") }
+            .distinct()
+            .map { "$it:$port" }
+            .toList()
+    }.getOrDefault(emptyList())
+    return if (addresses.isEmpty()) "无（未连接 WiFi？）" else addresses.joinToString("、")
+}
+
+private data class ListenUi(val text: String, val error: Boolean?)
+
+/** 只给用户看结论：正常 / 异常：简短原因；诊断细节一律只进 LogBus。 */
+private fun listenStatus(state: String?, running: Boolean, port: Int): ListenUi = when {
+    !running -> ListenUi("未运行", null)
+    state == null -> ListenUi("检测中…", null)
+    state.contains("被占用") || state.startsWith("【绑定失败】") -> {
+        val reason = if (state.contains("被占用")) "端口 $port 被占用" else "绑定失败"
+        ListenUi("异常：$reason", true)
+    }
+    state.startsWith("【") -> {
+        val stage = state.removePrefix("【").substringBefore("】")
+        ListenUi("异常：${stage.ifBlank { "监听失败" }}", true)
+    }
+    else -> ListenUi("正常", false)
 }

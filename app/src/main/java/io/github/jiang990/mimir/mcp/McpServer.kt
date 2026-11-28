@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.mcp
 
+import io.github.jiang990.mimir.state.GatewayState
 import io.github.jiang990.mimir.tools.ToolRegistry
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -61,6 +62,8 @@ class McpServer(
 
         if (method == "initialize") {
             val newSession = sessions.create()
+            // 会话建立后立即可见（在生成响应之前写入）
+            GatewayState.sessionCount.value = sessions.count()
             return McpResult(
                 status = 200,
                 body = successResponse(id, initializeResult()).toString(),
@@ -113,6 +116,8 @@ class McpServer(
         }
 
         val result = registry.call(tool, arguments, sourceIp)
+        // tools/call 成功执行后计数 +1（在生成 JSON-RPC 响应之前写入）
+        if (!result.isError) GatewayState.callCount.update { it + 1 }
         return buildJsonObject {
             put("content", buildJsonArray {
                 add(buildJsonObject {

@@ -113,7 +113,6 @@ class ToolRegistry(
             return ToolResult.error(text)
         }
 
-        GatewayState.callCount.update { it + 1 }
         val startedAt = SystemClock.elapsedRealtime()
         val result = try {
             withTimeout(TOOL_TIMEOUT_MS) {
