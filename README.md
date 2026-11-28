@@ -1,4 +1,4 @@
-# Heimdall（守桥人）
+# Heimdall
 
 Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器，把 shell、日志、截图、输入等整机能力暴露给局域网内的 MCP 客户端（例如 iPhone 上的 Claude Code / MCP 客户端），用于「远程开发 Android App」的闭环。
 

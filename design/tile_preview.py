@@ -22,7 +22,7 @@ def outline(d, outer, inner):
     mo=Image.composite(Image.new("L",(U,U),0),mo,mi)
     return mo
 
-# A: 拱门 + 钥孔（守桥人的门）
+# A: 拱门 + 钥孔（Heimdall 的门）
 def iconA():
     im,d=canvas()
     outer=[("rr",5.5,9.5,18.5,20.5,0),("el",5.5,3.5,18.5,15.5)]

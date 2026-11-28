@@ -1,4 +1,4 @@
-# Heimdall（守桥人）
+# Heimdall
 
 > 给一台已 root 的 Android 手机加一个 MCP 服务器，让电脑或其他设备上的 AI 能接管它。
 > 名字取自北欧神话：Bifrost 是彩虹桥，Heimdall 是守在桥头的看护者。

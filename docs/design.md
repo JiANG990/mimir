@@ -1,9 +1,8 @@
-# Heimdall（守桥人）— Android 整机 MCP 网关 设计文档
+# Heimdall — Android 整机 MCP 网关 设计文档
 
 - 英文名：Heimdall
-- 中文名：守桥人
 - 包名：`io.github.jiang990.heimdall`
-- 命名由来：Bifrost 是北欧神话的彩虹桥，Heimdall 是守桥人——守着桥看着九界。本篇网关就是「守在这台安卓机器桥头、看护并操控整机」的那一位。
+- 命名由来：Bifrost 是北欧神话的彩虹桥，Heimdall 是守在桥头看着九界的那一位。本篇网关就是「守在这台安卓机器桥头、看护并操控整机」的那一位。
 
 版本：v1.3（局域网限定 + Root/Shizuku 双后端 + 22 工具）
 日期：2026-11-28

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""守桥人 HTTP 韧性自测（真机或本机对 127.0.0.1:PORT 跑）。
+"""Heimdall HTTP 韧性自测（真机或本机对 127.0.0.1:PORT 跑）。
 
 验证：
 1. GET /health 200
