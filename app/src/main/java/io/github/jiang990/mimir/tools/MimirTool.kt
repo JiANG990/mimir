@@ -1,0 +1,68 @@
+package io.github.jiang990.mimir.tools
+
+import android.content.Context
+import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.privilege.PrivBackend
+import io.github.jiang990.mimir.shell.ShellRunner
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/** 能力包：对应 design.md §0 的核心 / 开发 / 调试 / 架构补充四组。 */
+enum class ToolPackage(val label: String) {
+    CORE("核心"),
+    DEV("开发"),
+    DEBUG("调试"),
+    APPS("架构补充"),
+}
+
+/** 工具风险分级（design.md §4.4），dangerous 默认关闭（M1 由能力包开关近似实现）。 */
+enum class RiskLevel(val label: String) {
+    SAFE("safe"),
+    SENSITIVE("sensitive"),
+    DANGEROUS("dangerous"),
+}
+
+class ToolResult(val text: String, val isError: Boolean = false) {
+    companion object {
+        fun ok(text: String): ToolResult = ToolResult(text, isError = false)
+        fun error(text: String): ToolResult = ToolResult(text, isError = true)
+    }
+}
+
+/** 工具执行上下文：由 [ToolRegistry] 在调用时构建，工具不持有后端引用。 */
+class ToolContext(
+    val appContext: Context,
+    val backend: PrivBackend,
+    val shell: ShellRunner,
+)
+
+/**
+ * 一个 MCP 工具。
+ *
+ * M1 只有 `ShellTool` / `LogcatTool` 的 `implemented = true`；其余 20 个是占位实现，
+ * 默认不会出现在 `tools/list` 里（见 [ToolRegistry]）。
+ */
+interface MimirTool {
+    val name: String
+    val description: String
+    val pkg: ToolPackage
+    val risk: RiskLevel
+    val requiredCaps: Set<Cap>
+
+    /** 是否已实现。占位工具必须为 false，避免客户端调用必然失败。 */
+    val implemented: Boolean get() = true
+
+    /** 占位工具的统一 schema；实现时覆盖。 */
+    fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        put("description", "M1 占位工具，schema 在实现时补全")
+    }
+
+    suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = placeholder()
+
+    /** 占位工具被误调用时的清晰返回（正常不可达）。 */
+    fun placeholder(): ToolResult = ToolResult.error(
+        "M1 骨架阶段尚未实现工具 `$name`，请查看 tools/ 目录中的 TODO",
+    )
+}

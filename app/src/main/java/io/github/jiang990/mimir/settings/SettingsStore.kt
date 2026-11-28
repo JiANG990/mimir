@@ -1,0 +1,113 @@
+package io.github.jiang990.mimir.settings
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import io.github.jiang990.mimir.privilege.BackendMode
+import io.github.jiang990.mimir.tools.ToolPackage
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+/** 默认端口：与 design.md 里 Bifrost 的 18080、App MCP 的 18100 错开，便于共存。 */
+const val DEFAULT_GATEWAY_PORT: Int = 8848
+
+/** 允许配置的端口范围（1024 以下需要 root 才能绑定）。 */
+const val MIN_GATEWAY_PORT: Int = 1024
+const val MAX_GATEWAY_PORT: Int = 65535
+
+/** 端口是否合法；UI 与设置层共用，避免静默回退。 */
+fun isValidGatewayPort(port: Int): Boolean = port in MIN_GATEWAY_PORT..MAX_GATEWAY_PORT
+
+/** 设置与令牌共用一个 DataStore 文件，避免同文件多实例异常。 */
+private val Context.mcpdDataStore: DataStore<Preferences> by preferencesDataStore(name = "mimir")
+
+/**
+ * 网关设置快照。全部带默认值，首次启动无需写入也能正常工作。
+ */
+data class GatewaySettings(
+    /** false = 仅本机（127.0.0.1）；true = 局域网（0.0.0.0） */
+    val bindLan: Boolean = false,
+    val port: Int = DEFAULT_GATEWAY_PORT,
+    /** 仅 CIDR；空表示「只允许回环」（局域网模式下显示黄条提示） */
+    val subnets: List<String> = emptyList(),
+    /** 回环地址是否免白名单检查（design.md §4.1 默认免检） */
+    val allowLoopback: Boolean = true,
+    val enabledPackages: Set<ToolPackage> = setOf(ToolPackage.CORE),
+    /** 仅用于 BootReceiver：上次退出时网关是否处于运行中 */
+    val lastRunning: Boolean = false,
+    /** 特权后端模式（自动 / 强制 Root / 强制 Shizuku） */
+    val backendMode: BackendMode = BackendMode.AUTO,
+)
+
+class SettingsStore(context: Context) {
+
+    private val appContext = context.applicationContext
+
+    /** TokenStore 需要复用同一个 DataStore 实例。 */
+    internal val dataStore: DataStore<Preferences> = appContext.mcpdDataStore
+
+    val settings: Flow<GatewaySettings> = dataStore.data.map { prefs -> prefs.toSettings() }
+
+    suspend fun snapshot(): GatewaySettings = settings.first()
+
+    suspend fun setBindLan(value: Boolean) = dataStore.edit { it[KEY_BIND_LAN] = value }
+
+    /** @throws IllegalArgumentException 端口越界（不静默回退到默认值） */
+    suspend fun setPort(port: Int) {
+        require(isValidGatewayPort(port)) { "端口需在 $MIN_GATEWAY_PORT–$MAX_GATEWAY_PORT 之间" }
+        dataStore.edit { it[KEY_PORT] = port }
+    }
+
+    /** @param subnets 已归一化、已去重、已截断到 16 条的 CIDR 列表 */
+    suspend fun setSubnets(subnets: List<String>) =
+        dataStore.edit { it[KEY_SUBNETS] = subnets.take(16).toSet() }
+
+    suspend fun setAllowLoopback(value: Boolean) =
+        dataStore.edit { it[KEY_LOOPBACK] = value }
+
+    suspend fun setEnabledPackages(packages: Set<ToolPackage>) =
+        dataStore.edit { prefs -> prefs[KEY_PACKAGES] = packages.map { it.name }.toSet() }
+
+    suspend fun setLastRunning(value: Boolean) =
+        dataStore.edit { it[KEY_LAST_RUNNING] = value }
+
+    /** 后端模式；变化由 GatewayService 监听并触发重新探测。 */
+    suspend fun setBackendMode(mode: BackendMode) =
+        dataStore.edit { it[KEY_BACKEND_MODE] = mode.name }
+
+    private fun Preferences.toSettings(): GatewaySettings {
+        val packages = this[KEY_PACKAGES]
+            ?.mapNotNull { name -> runCatching { ToolPackage.valueOf(name) }.getOrNull() }
+            ?.toSet()
+            ?.takeIf { it.isNotEmpty() }
+            ?: setOf(ToolPackage.CORE)
+        return GatewaySettings(
+            bindLan = this[KEY_BIND_LAN] ?: false,
+            port = (this[KEY_PORT] ?: DEFAULT_GATEWAY_PORT).coerceIn(MIN_GATEWAY_PORT, MAX_GATEWAY_PORT),
+            subnets = (this[KEY_SUBNETS] ?: emptySet()).sorted(),
+            allowLoopback = this[KEY_LOOPBACK] ?: true,
+            enabledPackages = packages,
+            lastRunning = this[KEY_LAST_RUNNING] ?: false,
+            backendMode = this[KEY_BACKEND_MODE]
+                ?.let { name -> runCatching { BackendMode.valueOf(name) }.getOrNull() }
+                ?: BackendMode.AUTO,
+        )
+    }
+
+    private companion object {
+        val KEY_BIND_LAN = booleanPreferencesKey("bind_lan")
+        val KEY_PORT = intPreferencesKey("port")
+        val KEY_SUBNETS = stringSetPreferencesKey("subnets")
+        val KEY_LOOPBACK = booleanPreferencesKey("allow_loopback")
+        val KEY_PACKAGES = stringSetPreferencesKey("enabled_packages")
+        val KEY_LAST_RUNNING = booleanPreferencesKey("last_running")
+        val KEY_BACKEND_MODE = stringPreferencesKey("backend_mode")
+    }
+}

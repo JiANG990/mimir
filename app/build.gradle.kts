@@ -6,11 +6,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.jiang990.heimdall"
+    namespace = "io.github.jiang990.mimir"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.github.jiang990.heimdall"
+        applicationId = "io.github.jiang990.mimir"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
