@@ -22,10 +22,10 @@ android {
         // 默认的 ~/.android/debug.keystore 每次重建，签名会变导致无法覆盖安装。
         // 改用仓库里这把固定密钥后，所有构建签名一致，可以直接盖装。
         getByName("debug") {
-            storeFile = file("heimdall-debug.jks")
-            storePassword = "heimdall"
-            keyAlias = "heimdall"
-            keyPassword = "heimdall"
+            storeFile = file("mimir-debug.jks")
+            storePassword = "mimir-debug"
+            keyAlias = "mimir"
+            keyPassword = "mimir-debug"
         }
     }
 
