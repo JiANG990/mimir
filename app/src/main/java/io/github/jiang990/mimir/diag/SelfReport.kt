@@ -5,7 +5,10 @@ import android.os.SystemClock
 import io.github.jiang990.mimir.BuildConfig
 import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.log.LogBus
+import io.github.jiang990.mimir.mcp.HttpGatewayServer
 import io.github.jiang990.mimir.log.LogLevel
+import io.github.jiang990.mimir.shell.ShellRunner
+import io.github.jiang990.mimir.tools.ToolRegistry
 import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -104,6 +107,18 @@ object SelfReport {
             put("verdict", if (problems.isEmpty()) "ok" else "degraded")
             put("problems", buildJsonArray { problems.forEach { add(JsonPrimitive(it)) } })
             put("limitations", buildJsonArray { limitations.forEach { add(JsonPrimitive(it)) } })
+            putJsonObject("limits") {
+                put("maxConnections", HttpGatewayServer.MAX_CONNECTIONS)
+                put("toolConcurrency", HttpGatewayServer.MAX_CONNECTIONS)
+                put("shellConcurrency", ShellRunner.MAX_CONCURRENCY)
+                put("shellActive", GatewayState.shellActiveCount.value)
+                put("toolTimeoutMs", ToolRegistry.TOOL_TIMEOUT_MS)
+                put("shellAcquireTimeoutMs", 3_000)
+                put(
+                    "note",
+                    "shell 并发是 4 路独立槽位：某一路卡住只损失 1/4 容量；4 路都忙时立即返回 busy 而不是排队",
+                )
+            }
             putJsonObject("capabilities") {
                 put("kernelListenTableReadable", kernelTableReadable)
                 put("note", "false 表示读不到内核监听表，监听状态改用 getsockname 与自连接探活确认")

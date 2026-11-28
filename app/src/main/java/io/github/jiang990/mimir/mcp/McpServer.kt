@@ -2,6 +2,7 @@ package io.github.jiang990.mimir.mcp
 
 import io.github.jiang990.mimir.diag.SelfReport
 import io.github.jiang990.mimir.state.GatewayState
+import io.github.jiang990.mimir.shell.ShellRunner
 import io.github.jiang990.mimir.tools.ToolRegistry
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonElement
@@ -238,7 +239,10 @@ class McpServer(
         put(
             "instructions",
             "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。" +
-                "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。",
+                "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。" +
+                "并发能力：连接/工具并行 ${HttpGatewayServer.MAX_CONNECTIONS} 路；" +
+                "shell 并发 ${ShellRunner.MAX_CONCURRENCY} 路（每路独立硬超时，某路卡住只损失 1/4 容量，占满时返回 busy 不排队）；" +
+                "单次工具调用超时 ${ToolRegistry.TOOL_TIMEOUT_MS}ms。精确数值以 mimir://self 的 limits 段为准。",
         )
     }
 }

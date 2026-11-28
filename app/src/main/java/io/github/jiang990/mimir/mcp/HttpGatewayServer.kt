@@ -764,7 +764,7 @@ class HttpGatewayServer(
         private const val BACKLOG = 64
 
         /** 同时在处理的连接上限；超出的直接关闭，避免线程与 fd 被耗尽。 */
-        private const val MAX_CONNECTIONS = 32
+        const val MAX_CONNECTIONS = 32
 
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024

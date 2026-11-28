@@ -61,6 +61,9 @@ object GatewayState {
 
     /** 被放弃的僵死 shell 线程数：超时后原命令可能仍在跑，这里只统计「已不再等它」。 */
     val shellStuckCount = MutableStateFlow(0)
+
+    /** 当前正在执行的 shell 路数（上限 4）。 */
+    val shellActiveCount = MutableStateFlow(0)
     val lastShellStuckElapsedMs = MutableStateFlow(-1L)
 
     fun reset() {
@@ -76,6 +79,7 @@ object GatewayState {
         httpSelfCheck.value = null
         httpBindInfo.value = null
         shellStuckCount.value = 0
+        shellActiveCount.value = 0
         lastShellStuckElapsedMs.value = -1L
     }
 }
