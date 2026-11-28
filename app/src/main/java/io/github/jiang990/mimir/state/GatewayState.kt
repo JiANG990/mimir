@@ -24,10 +24,19 @@ object GatewayState {
 
     val lastError = MutableStateFlow<String?>(null)
 
-    /** 累计接入的 TCP 连接数（含被白名单拒绝的），用来判断外部到底有没有打进来。 */
+    /** 累计接入的**外部** TCP 连接数（含被白名单拒绝的），用来判断外部到底有没有打进来。 */
     val connectionCount = MutableStateFlow(0)
 
-    /** 最近一次接入的来源 IP（TCP peer，非代理头）。 */
+    /**
+     * 累计的**内部**探活连接数（看门狗 `probeSelf()` 与启动自检）。
+     *
+     * 这些连接来自回环地址、由本应用自己发起，不代表外部有客户端接入，
+     * 因此不计入 [connectionCount]、也不写 [lastPeer]；单独计数便于区分
+     * 「网关在 accept」和「真的有外部客户端」。
+     */
+    val internalConnectionCount = MutableStateFlow(0)
+
+    /** 最近一次**外部**接入的来源 IP（TCP peer，非代理头）。 */
     val lastPeer = MutableStateFlow<String?>(null)
 
     /** 最近一次 accept 的单调时刻（elapsedRealtime，-1=从未）；配合 acceptThreadAlive 判断 accept 是否真在转。 */
@@ -55,6 +64,7 @@ object GatewayState {
         listenAddress.value = null
         sessionCount.value = 0
         connectionCount.value = 0
+        internalConnectionCount.value = 0
         lastPeer.value = null
         lastAcceptElapsedMs.value = -1L
         acceptThreadAlive.value = false

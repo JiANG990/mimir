@@ -3,13 +3,19 @@ package io.github.jiang990.mimir.ui
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +30,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +39,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -48,6 +57,7 @@ import io.github.jiang990.mimir.privilege.ShizukuState
 import io.github.jiang990.mimir.service.GatewayService
 import io.github.jiang990.mimir.security.IpWhitelist
 import io.github.jiang990.mimir.state.GatewayState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -68,6 +78,14 @@ fun StatusScreen() {
     val lastPeer by GatewayState.lastPeer.collectAsState()
     val lastError by GatewayState.lastError.collectAsState()
     val httpSelfCheck by GatewayState.httpSelfCheck.collectAsState()
+
+    // 指标采样历史：每 500ms 采一次，按 2s 时间桶聚合成 K 线（最多保留 30 个桶）。
+    val metricSamples = rememberMetricSamples()
+    val sessionCandles = remember(metricSamples) { buildCandles(metricSamples) { it.session } }
+    val callCandles = remember(metricSamples) { buildCandles(metricSamples) { it.call } }
+    val connCandles = remember(metricSamples) {
+        buildCandles(metricSamples, cumulative = true) { it.conn }
+    }
 
     // UI 与服务共用同一个 BackendManager，服务未运行时也能主动请求授权
     val manager = remember { BackendManager.get(context) }
@@ -132,9 +150,9 @@ fun StatusScreen() {
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
-                MetricRow("已连接会话", sessionCount.toString())
-                MetricRow("本次调用", callCount.toString())
-                MetricRow("累计连接", connectionCount.toString())
+                CandleMetric("已连接会话", sessionCount, sessionCandles)
+                CandleMetric("本次调用", callCount, callCandles)
+                CandleMetric("累计连接", connectionCount, connCandles, cumulative = true)
                 MetricRow("最近来源", lastPeer ?: "—")
             }
         }
@@ -390,4 +408,213 @@ private fun listenStatus(state: String?, running: Boolean, port: Int): ListenUi 
         ListenUi("异常：${stage.ifBlank { "监听失败" }}", true)
     }
     else -> ListenUi("正常", false)
+}
+
+
+// ---------------------------------------------------------------------------
+// 指标 K 线：UI 侧固定间隔采样 + 2s 时间桶聚合，Canvas 手绘，不引入图表库。
+// ---------------------------------------------------------------------------
+
+/** 采样间隔：500ms。桶是 2s，一个桶内 4 个采样点，才可能有真实的最高/最低。 */
+private const val SAMPLE_INTERVAL_MS = 500L
+
+/** 时间桶宽度：2s。 */
+private const val BUCKET_MS = 2_000L
+
+/** 最多保留多少个桶（30 个桶 = 最近 60s）。 */
+private const val MAX_BUCKETS = 30
+
+/** 图表高度：紧凑，不前铺满屏。 */
+private val CHART_HEIGHT = 40.dp
+
+/** 一次采样的三个计数快照。 */
+private data class MetricSample(
+    val session: Int,
+    val call: Int,
+    val conn: Int,
+    val atMs: Long,
+)
+
+/** 一根蜡烛：开盘/收盘/最高/最低（单位与指标一致）。 */
+private data class Candle(val open: Float, val close: Float, val high: Float, val low: Float)
+
+/**
+ * 每 500ms 读一次 [GatewayState] 的三个计数，交给时间桶聚合。
+ * 放在 remember + LaunchedEffect 里：离开页面自动取消，不泄漏协程；
+ * 页面重建会从空白重新采集（不会因历史序列缺失而崩）。
+ */
+@Composable
+private fun rememberMetricSamples(): List<MetricSample> {
+    val samples = remember { mutableStateOf<List<MetricSample>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        val buffer = ArrayDeque<MetricSample>()
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            buffer.addLast(
+                MetricSample(
+                    session = GatewayState.sessionCount.value,
+                    call = GatewayState.callCount.value,
+                    conn = GatewayState.connectionCount.value,
+                    atMs = now,
+                ),
+            )
+            // 按时间裁掉超出窗口的旧采样，内存有界。
+            val cutoff = now - (MAX_BUCKETS + 2) * BUCKET_MS
+            while (buffer.isNotEmpty() && buffer.first().atMs < cutoff) buffer.removeFirst()
+            samples.value = buffer.toList()
+            delay(SAMPLE_INTERVAL_MS)
+        }
+    }
+    return samples.value
+}
+
+/**
+ * 把采样序列按绝对时间桶（[BUCKET_MS]）聚合，取最近 [MAX_BUCKETS] 个桶。
+ *
+ * 普通指标：open=桶首采样、close=桶末采样、high/low=桶内极值。
+ * 累计量（[cumulative]=true）：直接用桶末-桶首的「每桶增量」画蜡烛，
+ * 开盘点在 0，涨绿跌红；否则累计曲线永远单调上升，K 线没有信息量。
+ *
+ * 少于两个采样点时返回空列表，由调用方显示占位，不伪造数据。
+ */
+private fun buildCandles(
+    samples: List<MetricSample>,
+    cumulative: Boolean = false,
+    selector: (MetricSample) -> Int,
+): List<Candle> {
+    if (samples.size < 2) return emptyList()
+    return samples
+        .groupBy { it.atMs / BUCKET_MS }
+        .toSortedMap()
+        .values
+        .map { bucket ->
+            val first = selector(bucket.first()).toFloat()
+            val last = selector(bucket.last()).toFloat()
+            if (cumulative) {
+                val delta = last - first
+                Candle(open = 0f, close = delta, high = maxOf(0f, delta), low = minOf(0f, delta))
+            } else {
+                val values = bucket.map(selector)
+                Candle(
+                    open = first,
+                    close = last,
+                    high = values.max().toFloat(),
+                    low = values.min().toFloat(),
+                )
+            }
+        }
+        .takeLast(MAX_BUCKETS)
+}
+
+/** 一组指标：标题 + 当前值（累计量附「每 2s 增量」小字）+ 紧凑蜡烛图。 */
+@Composable
+private fun CandleMetric(
+    title: String,
+    value: Int,
+    candles: List<Candle>,
+    cumulative: Boolean = false,
+) {
+    val rising = if (isSystemInDarkTheme()) Color(0xFF81C784) else Color(0xFF2E7D32)
+    val falling = MaterialTheme.colorScheme.error
+    val flat = MaterialTheme.colorScheme.outlineVariant
+    val axis = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(96.dp),
+            )
+            Text(
+                text = value.toString(),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (cumulative) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "每 2s 增量",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
+        if (candles.isEmpty()) {
+            // 刚打开 / 还不到两个采样点：灰线 + 文案占位，不画假数据。
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(CHART_HEIGHT),
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawLine(
+                        color = axis,
+                        start = Offset(0f, size.height / 2f),
+                        end = Offset(size.width, size.height / 2f),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+                Text(
+                    text = "采集中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(CHART_HEIGHT),
+            ) {
+                val top = 2.dp.toPx()
+                val bottom = size.height - 2.dp.toPx()
+                val minValue = candles.minOf { it.low }
+                val maxValue = candles.maxOf { it.high }
+                val range = (maxValue - minValue).takeIf { it > 0f } ?: 1f
+                fun y(value: Float): Float = top + (maxValue - value) / range * (bottom - top)
+
+                // 累计增量图的 0 轴：绿柱在上、红柱在下。
+                if (cumulative) {
+                    val zeroY = y(0f)
+                    drawLine(
+                        color = axis,
+                        start = Offset(0f, zeroY),
+                        end = Offset(size.width, zeroY),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+
+                val slot = size.width / candles.size
+                val bodyWidth = (slot * 0.55f).coerceAtLeast(1.dp.toPx())
+                val wickWidth = 1.dp.toPx()
+                val minBody = 0.5.dp.toPx()
+                candles.forEachIndexed { index, candle ->
+                    val centerX = slot * (index + 0.5f)
+                    val color = when {
+                        candle.close > candle.open -> rising
+                        candle.close < candle.open -> falling
+                        else -> flat
+                    }
+                    drawLine(
+                        color = color,
+                        start = Offset(centerX, y(candle.high)),
+                        end = Offset(centerX, y(candle.low)),
+                        strokeWidth = wickWidth,
+                    )
+                    val bodyTop = y(maxOf(candle.open, candle.close))
+                    val bodyHeight = (y(minOf(candle.open, candle.close)) - bodyTop)
+                        .coerceAtLeast(minBody)
+                    drawRect(
+                        color = color,
+                        topLeft = Offset(centerX - bodyWidth / 2f, bodyTop),
+                        size = Size(bodyWidth, bodyHeight),
+                    )
+                }
+            }
+        }
+    }
 }

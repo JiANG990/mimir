@@ -109,6 +109,7 @@ object SelfReport {
                 put("uptimeSeconds", uptimeSec ?: -1)
                 put("lastAcceptAgoSeconds", lastAcceptAgoSec ?: -1)
                 put("connectionCount", GatewayState.connectionCount.value)
+                put("internalConnections", GatewayState.internalConnectionCount.value)
                 put("lastAcceptPeer", if (GatewayState.lastAcceptElapsedMs.value > 0) GatewayState.lastPeer.value ?: "" else "")
                 put("lastPeer", GatewayState.lastPeer.value ?: "")
                 put("httpSelfCheck", GatewayState.httpSelfCheck.value ?: "")

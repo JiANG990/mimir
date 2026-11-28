@@ -312,9 +312,46 @@ class HttpGatewayServer(
         }
     }
 
+    /**
+     * 内部探活的「本地端口 → 登记时刻」表。
+     *
+     * 只靠「来源是回环地址」区分不了自连接：adb forward、同机 Termux 走的也是回环，
+     * 那是真正的外部客户端，必须照旧计入 [GatewayState.connectionCount]。
+     * 因此由发起方在 connect **之前**把自己 socket 的本地端口登记进来，
+     * handleConnection 只在「回环来源 + 端口命中登记 + 登记不超过
+     * [INTERNAL_PROBE_TTL_MS]」三条同时成立时才算内部连接，并立刻消费掉登记项。
+     */
+    private val internalProbePorts = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+
+    private fun markInternalProbe(localPort: Int) {
+        if (localPort <= 0) return
+        val now = SystemClock.elapsedRealtime()
+        // 顺手清掉过期的登记项（探活失败时可能没被消费）
+        internalProbePorts.entries.removeIf { now - it.value > INTERNAL_PROBE_TTL_MS }
+        internalProbePorts[localPort] = now
+    }
+
+    /** 这条连接是不是本应用自己发起的探活；命中即消费登记项，一次连接只算一次。 */
+    private fun isInternalProbe(client: Socket, peerIp: String): Boolean {
+        if (!isLoopbackAddress(peerIp)) return false
+        val peerPort = runCatching { client.port }.getOrDefault(-1)
+        if (peerPort <= 0) return false
+        val claimedAt = internalProbePorts.remove(peerPort) ?: return false
+        return SystemClock.elapsedRealtime() - claimedAt <= INTERNAL_PROBE_TTL_MS
+    }
+
+    private fun isLoopbackAddress(ip: String): Boolean =
+        ip == "::1" || ip == "0:0:0:0:0:0:0:1" || ip.startsWith("127.")
+
     /** 自连接探活：能完成 TCP 握手才算「真的在 accept」。 */
     private fun probeSelf(): Boolean = runCatching {
         Socket().use {
+            // 先 bind 拿到本地端口并登记，再 connect：避免「accept 已派发、登记还没来得及写」的竞态。
+            // bind 失败不能影响探活本身，只是这条连接会按外部连接计数（宁可多算，不可误判网关死了）。
+            runCatching {
+                it.bind(InetSocketAddress(0))
+                markInternalProbe(it.localPort)
+            }
             it.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 1_000)
         }
         true
@@ -377,8 +414,14 @@ class HttpGatewayServer(
             // peer IP 一律取自 TCP 层，绝不读代理头
             val peerIp = runCatching { client.inetAddress?.hostAddress }.getOrNull()
             val ip = normalizePeerAddress(peerIp ?: "0.0.0.0")
-            GatewayState.connectionCount.value += 1
-            GatewayState.lastPeer.value = ip
+            // 本应用自己的探活（看门狗 probeSelf / 启动自检）不算外部接入
+            val internal = isInternalProbe(client, ip)
+            if (internal) {
+                GatewayState.internalConnectionCount.value += 1
+            } else {
+                GatewayState.connectionCount.value += 1
+                GatewayState.lastPeer.value = ip
+            }
             GatewayState.lastAcceptElapsedMs.value = SystemClock.elapsedRealtime()
 
             val input = BufferedInputStream(client.getInputStream())
@@ -388,7 +431,7 @@ class HttpGatewayServer(
                 respond(output, 400, null)
                 return
             }
-            LogBus.info("接入 $ip：${request.method} ${request.path}")
+            LogBus.info("接入 $ip${if (internal) "（内部探活）" else ""}：${request.method} ${request.path}")
             when {
                 request.method == "GET" && request.path == "/health" -> handleHealth(ip, output)
                 request.method == "POST" && request.path == "/mcp" -> handleMcp(ip, request, output)
@@ -689,6 +732,13 @@ class HttpGatewayServer(
     private fun selfCheckOnce(connectHost: String): Int {
         val token = tokenStore.current()
         Socket().use { socket ->
+            // 自检本身就是本应用的内部探活：先登记本地端口，再连回环
+            if (isLoopbackAddress(connectHost)) {
+                runCatching {
+                    socket.bind(InetSocketAddress(0))
+                    markInternalProbe(socket.localPort)
+                }
+            }
             socket.connect(InetSocketAddress(InetAddress.getByName(connectHost), port), 1_500)
             socket.soTimeout = 1_500
             val request = buildString {
@@ -721,6 +771,9 @@ class HttpGatewayServer(
 
         /** 看门狗两次心跳之间超出这个静默量，判定进程被系统挂起过。 */
         private const val FREEZE_GAP_MS = 10_000L
+
+        /** 内部探活登记项的有效期：超过这个时间的本地端口登记不再算内部连接。 */
+        private const val INTERNAL_PROBE_TTL_MS = 10_000L
 
         /** 去掉 IPv6 方括号、`%scope` 与 `ip:port` 里的端口。 */
         internal fun normalizePeerAddress(raw: String): String {
