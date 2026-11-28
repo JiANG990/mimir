@@ -28,6 +28,9 @@ object SelfReport {
     /** 距上次 accept 超过这么多秒，视为 accept 可能卡住（且期间有连接失败时才有意义）。 */
     private const val STALE_ACCEPT_MS = 5 * 60_000L
 
+    /** 最近一次「被冻结」超过这么久就算陈旧，不再作为问题上报。 */
+    private const val FREEZE_STALE_MS = 10 * 60_000L
+
     suspend fun build(): JsonObject {
         val app = runCatching { MimirApp.instance }.getOrNull()
         val settings = runCatching { app?.settings?.snapshot() }.getOrNull()
@@ -59,7 +62,19 @@ object SelfReport {
         if (GatewayState.backendLabel.value == "未探测" || GatewayState.backendLabel.value == "受限") {
             problems += "特权后端不可用：${GatewayState.backendLabel.value}"
         }
-        GatewayState.httpSelfCheck.value?.let { problems += "监听自检：$it" }
+        // 自检「通过」不是问题，只有失败信息才算
+        GatewayState.httpSelfCheck.value
+            ?.takeIf { !it.contains("通过") }
+            ?.let { problems += "监听自检：$it" }
+
+        val freezeCount = GatewayState.freezeCount.value
+        val lastFreezeMs = GatewayState.lastFreezeElapsedMs.value
+        val freezeAgoSec = if (lastFreezeMs > 0) (nowMs - lastFreezeMs) / 1000 else null
+        val freezeRecent = freezeAgoSec != null && freezeAgoSec * 1000 <= FREEZE_STALE_MS
+        if (freezeRecent) {
+            problems += "进程被系统冻结过 ${freezeCount} 次（最近 ${GatewayState.lastFreezeGapMs.value / 1000}s），" +
+                "后台时不会 accept，客户端表现为连接超时；请在系统设置里允许本应用后台运行"
+        }
 
         val recentIssues = LogBus.entries.value
             .filter { it.isError || it.level == LogLevel.WARN }
@@ -101,6 +116,11 @@ object SelfReport {
                 put("android", Build.VERSION.RELEASE)
                 put("sdk", Build.VERSION.SDK_INT)
                 put("processPid", android.os.Process.myPid())
+            }
+            putJsonObject("freeze") {
+                put("count", freezeCount)
+                put("lastGapMilliseconds", GatewayState.lastFreezeGapMs.value)
+                put("lastAgoSeconds", freezeAgoSec ?: -1)
             }
             put("recentIssues", buildJsonArray {
                 recentIssues.forEach { entry ->

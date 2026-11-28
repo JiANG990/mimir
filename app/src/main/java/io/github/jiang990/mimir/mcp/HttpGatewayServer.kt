@@ -226,9 +226,21 @@ class HttpGatewayServer(
         watchdogThread = Thread({
             var probeFails = 0
             var ticks = 0
+            var lastTick = SystemClock.elapsedRealtime()
             while (running && generation == watchdogGeneration) {
                 runCatching { Thread.sleep(2_000) }
                 if (!running || generation != watchdogGeneration) return@Thread
+                // 看门狗自己就是「进程还在转」的探针：一次睡 2s 却过了很久，
+                // 说明整个进程被系统挂起过（ColorOS 的 app_hans_limit_/SIGSTOP 就是这种）。
+                val nowTick = SystemClock.elapsedRealtime()
+                val gap = nowTick - lastTick - 2_000
+                lastTick = nowTick
+                if (gap > FREEZE_GAP_MS) {
+                    GatewayState.freezeCount.value += 1
+                    GatewayState.lastFreezeGapMs.value = gap
+                    GatewayState.lastFreezeElapsedMs.value = nowTick
+                    LogBus.warn("进程疑似被系统冻结 ${gap / 1000}s：期间不 accept，客户端表现为连接超时")
+                }
                 val current = acceptThread
                 if (current == null || !current.isAlive) {
                     LogBus.error("accept 线程已退出，自动重启")
@@ -659,6 +671,9 @@ class HttpGatewayServer(
 
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+
+        /** 看门狗两次心跳之间超出这个静默量，判定进程被系统挂起过。 */
+        private const val FREEZE_GAP_MS = 10_000L
 
         /** 去掉 IPv6 方括号、`%scope` 与 `ip:port` 里的端口。 */
         internal fun normalizePeerAddress(raw: String): String {

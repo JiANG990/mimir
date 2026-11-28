@@ -45,6 +45,11 @@ object GatewayState {
     /** 实际监听信息（connector + 内核监听表），用于确认到底绑成了 IPv4 还是 v4-mapped。 */
     val httpBindInfo = MutableStateFlow<String?>(null)
 
+    /** 进程被系统挂起（后台冻结/SIGSTOP）的次数与最近一次的静默时长。 */
+    val freezeCount = MutableStateFlow(0)
+    val lastFreezeGapMs = MutableStateFlow(-1L)
+    val lastFreezeElapsedMs = MutableStateFlow(-1L)
+
     fun reset() {
         running.value = false
         listenAddress.value = null
