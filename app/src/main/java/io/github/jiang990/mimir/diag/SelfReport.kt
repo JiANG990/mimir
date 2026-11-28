@@ -108,15 +108,41 @@ object SelfReport {
             put("problems", buildJsonArray { problems.forEach { add(JsonPrimitive(it)) } })
             put("limitations", buildJsonArray { limitations.forEach { add(JsonPrimitive(it)) } })
             putJsonObject("limits") {
-                put("maxConnections", HttpGatewayServer.MAX_CONNECTIONS)
-                put("toolConcurrency", HttpGatewayServer.MAX_CONNECTIONS)
-                put("shellConcurrency", ShellRunner.MAX_CONCURRENCY)
-                put("shellActive", GatewayState.shellActiveCount.value)
-                put("toolTimeoutMs", ToolRegistry.TOOL_TIMEOUT_MS)
-                put("shellAcquireTimeoutMs", 3_000)
+                putJsonObject("httpConnections") {
+                    put("max", HttpGatewayServer.MAX_CONNECTIONS)
+                    put("onExceeded", "新连接被直接关闭，不排队、不阻塞已建立的连接")
+                }
+                putJsonObject("toolCalls") {
+                    put("maxConcurrent", HttpGatewayServer.MAX_CONNECTIONS)
+                    put("queue", "none")
+                    put(
+                        "meaning",
+                        "最多同时处理 32 个 MCP 请求；不同连接上的工具调用互不等待。这不是 shell 并发数。",
+                    )
+                }
+                putJsonObject("shell") {
+                    put("maxConcurrent", ShellRunner.MAX_CONCURRENCY)
+                    put("activeNow", GatewayState.shellActiveCount.value)
+                    put("acquireTimeoutMs", 3_000)
+                    put(
+                        "countsWhat",
+                        "只统计「正在执行的 shell 命令条数」；任何一个走特权 shell 的工具调用都占一个槽位（shell/shell_ro/su_shell/logcat/net/pkg/settings/ui/env…）",
+                    )
+                    put("onSaturated", "第 5 个并发 shell 请求在 3s 内拿不到槽位就返回 busy=true，绝不排队")
+                    put(
+                        "onTimeout",
+                        "单条命令超过自己的 timeoutMs 后，该槽位被放弃并换新 worker；原命令可能仍在设备上运行，这是放弃等待不是取消",
+                    )
+                    put("maxAbandonedWorkers", 8)
+                    put("onAbandonLimit", "超过 8 个僵死 worker 后拒绝新的 shell 调用，直到进程重启")
+                }
+                putJsonObject("toolCall") {
+                    put("timeoutMs", ToolRegistry.TOOL_TIMEOUT_MS)
+                    put("onTimeout", "返回 isError=true 的超时错误；不会终止仍在设备上运行的命令")
+                }
                 put(
-                    "note",
-                    "shell 并发是 4 路独立槽位：某一路卡住只损失 1/4 容量；4 路都忙时立即返回 busy 而不是排队",
+                    "howToReadThis",
+                    "32 是连接/请求并行度，4 是 shell 命令并行度，两者不是同一个数；不要把 32 理解为能同时跑 32 条 shell。",
                 )
             }
             putJsonObject("capabilities") {

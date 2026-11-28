@@ -240,9 +240,10 @@ class McpServer(
             "instructions",
             "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。" +
                 "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。" +
-                "并发能力：连接/工具并行 ${HttpGatewayServer.MAX_CONNECTIONS} 路；" +
-                "shell 并发 ${ShellRunner.MAX_CONCURRENCY} 路（每路独立硬超时，某路卡住只损失 1/4 容量，占满时返回 busy 不排队）；" +
-                "单次工具调用超时 ${ToolRegistry.TOOL_TIMEOUT_MS}ms。精确数值以 mimir://self 的 limits 段为准。",
+                "并发能力（三个数不要混用）：① 最多同时处理 ${HttpGatewayServer.MAX_CONNECTIONS} 个 MCP 请求（连接级，排队队列为无，超出直接拒绝）；" +
+                "② shell 命令最多同时执行 ${ShellRunner.MAX_CONCURRENCY} 条，任何一个走特权 shell 的工具调用都占一个槽位，" +
+                "占满后新的 shell 请求 3 秒内拿不到槽位即返回 busy=true（不排队），单条命令超时后该槽位被放弃并换新 worker；" +
+                "③ 单次工具调用超时 ${ToolRegistry.TOOL_TIMEOUT_MS}ms。机器可读版本见 mimir://self 的 limits 段。",
         )
     }
 }
