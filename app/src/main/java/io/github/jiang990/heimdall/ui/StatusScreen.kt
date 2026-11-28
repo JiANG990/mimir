@@ -57,6 +57,7 @@ fun StatusScreen() {
     val sessionCount by GatewayState.sessionCount.collectAsState()
     val callCount by GatewayState.callCount.collectAsState()
     val lastError by GatewayState.lastError.collectAsState()
+    val httpSelfCheck by GatewayState.httpSelfCheck.collectAsState()
 
     // UI 与服务共用同一个 BackendManager，服务未运行时也能主动请求授权
     val manager = remember { BackendManager.get(context) }
@@ -209,6 +210,14 @@ fun StatusScreen() {
                     }
                 }
             }
+        }
+
+        httpSelfCheck?.let { message ->
+            Text(
+                text = "监听异常：$message",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
 
         lastError?.let { message ->

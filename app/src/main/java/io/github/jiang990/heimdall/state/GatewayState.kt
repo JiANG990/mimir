@@ -24,9 +24,13 @@ object GatewayState {
 
     val lastError = MutableStateFlow<String?>(null)
 
+    /** HTTP 监听自检失败原因；null = 正常。监听成功但客户端连不上时在状态页显示红字。 */
+    val httpSelfCheck = MutableStateFlow<String?>(null)
+
     fun reset() {
         running.value = false
         listenAddress.value = null
         sessionCount.value = 0
+        httpSelfCheck.value = null
     }
 }

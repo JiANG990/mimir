@@ -23,6 +23,13 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.StandardSocketOptions
+import java.net.StandardProtocolFamily
 
 /**
  * Streamable HTTP 传输层（design.md §3）与三层安全中间件（design.md §4）。
@@ -45,10 +52,20 @@ class HttpGatewayServer(
     private val rateLimiter: RateLimiter = RateLimiter(),
 ) {
 
+    @Volatile
     private var engine: EmbeddedServer<*, *>? = null
 
     fun start() {
-        val server = embeddedServer(CIO, host = host, port = port) {
+        // 先停旧 engine：Ktor engine 不可复用，残留的旧 socket 会让新监听「看着成功其实连不上」
+        stop()
+
+        // 1) 显式解析监听地址，交给 Ktor 的是 IPv4 字面量（避免 localhost 被解析成 ::1）
+        val bindHost = resolveBindHost()
+
+        // 2) 用纯 IPv4 socket 预检端口，确认 8848 没有被别的进程占用
+        preflightBind(bindHost)
+
+        val server = embeddedServer(CIO, host = bindHost, port = port) {
             routing {
                 // 只做连通性探针，仍受白名单保护（LAN 模式下也便于确认网段是否放行）
                 get("/health") { call.handleHealth() }
@@ -57,14 +74,119 @@ class HttpGatewayServer(
         }
         server.start(wait = false)
         engine = server
-        LogBus.info("HTTP 服务已监听 $host:$port")
+        GatewayState.httpSelfCheck.value = null
+        LogBus.info("HTTP 服务已监听 $bindHost:$port（${familyOf(bindHost)}）")
+
+        // 3) 监听成功 ≠ 真能连上：真机上出现过 ss 显示 LISTEN 但客户端连接超时，
+        //    所以启动后必须从本进程自连接一次 /health 验证
+        runSelfCheck(server, bindHost)
     }
 
     fun stop() {
         val current = engine ?: return
+        // 先置空 engine：正在跑的自检会据此停止，不会把结果写回新启动的实例
         engine = null
+        GatewayState.httpSelfCheck.value = null
         runCatching { current.stop(500, 1_500) }
         LogBus.info("HTTP 服务已停止")
+    }
+
+    /** 解析监听地址；loopback 必须是 IPv4 字面量（真机上的 v4-mapped 监听曾导致连接超时）。 */
+    private fun resolveBindHost(): String {
+        val resolved = try {
+            InetAddress.getByName(host)
+        } catch (t: Throwable) {
+            val message = "无法解析监听地址 $host：${t.message ?: t.javaClass.simpleName}"
+            GatewayState.httpSelfCheck.value = message
+            LogBus.error(message)
+            throw IllegalStateException(message, t)
+        }
+        val literal = resolved.hostAddress ?: host
+        if (resolved is Inet6Address) {
+            LogBus.warn("监听地址 $host 解析为 IPv6（$literal）；回环应使用 IPv4 字面量")
+        }
+        return literal
+    }
+
+    /** 端口占用/权限预检：AF_INET 显式绑定一次再释放，确保 IPv4 监听确实可用。 */
+    private fun preflightBind(bindHost: String) {
+        try {
+            val address = InetAddress.getByName(bindHost)
+            ServerSocketChannel.open(StandardProtocolFamily.INET).use { channel ->
+                channel.setOption(StandardSocketOptions.SO_REUSEADDR, true)
+                channel.bind(InetSocketAddress(address, port), 8)
+            }
+        } catch (t: Throwable) {
+            val message = "端口 $port 预检失败（可能被其它进程占用或无权限）：" +
+                "${t.message ?: t.javaClass.simpleName}"
+            GatewayState.httpSelfCheck.value = message
+            LogBus.error(message)
+            throw IllegalStateException(message, t)
+        }
+    }
+
+    private fun familyOf(bindHost: String): String =
+        if (bindHost.contains(':')) "IPv6" else "IPv4"
+
+    /** 启动后自检：本进程连一次 127.0.0.1:port/health，失败则红字提示而不是静默成功。 */
+    private fun runSelfCheck(server: EmbeddedServer<*, *>, bindHost: String) {
+        Thread({
+            val deadline = SystemClock.elapsedRealtime() + 8_000
+            var lastError = "尚未建立连接"
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (engine !== server) return@Thread // 已被停止或替换
+                val result = runCatching { selfCheckOnce() }
+                val status = result.getOrNull()
+                if (status != null) {
+                    when {
+                        status == 200 -> {
+                            GatewayState.httpSelfCheck.value = null
+                            LogBus.info("HTTP 自检通过：本进程已连通 $bindHost:$port/health")
+                            return@Thread
+                        }
+
+                        status == 403 -> {
+                            // 回环白名单被用户关掉时也返回 403，链路本身是通的
+                            GatewayState.httpSelfCheck.value = null
+                            LogBus.warn("HTTP 自检返回 403：回环未放行，链路可达但不允许访问")
+                            return@Thread
+                        }
+
+                        else -> lastError = "HTTP $status"
+                    }
+                } else {
+                    lastError = result.exceptionOrNull()?.let { t ->
+                        t.message ?: t.javaClass.simpleName
+                    } ?: "未知错误"
+                }
+                Thread.sleep(250)
+            }
+            val message = "监听已建立（ss 显示 LISTEN）但自连接 127.0.0.1:$port/health 失败：$lastError；" +
+                "请检查系统防火墙 / 应用后台限制"
+            GatewayState.httpSelfCheck.value = message
+            LogBus.error(message)
+        }, "heimdall-http-selfcheck").apply { isDaemon = true }.start()
+    }
+
+    /** 返回 /health 的 HTTP 状态码；连不上直接抛异常。 */
+    private fun selfCheckOnce(): Int {
+        val token = tokenStore.current()
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 1_500)
+            socket.soTimeout = 1_500
+            val request = buildString {
+                append("GET /health HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:$port\r\n")
+                if (!token.isNullOrEmpty()) append("Authorization: Bearer $token\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            socket.getOutputStream().apply {
+                write(request.toByteArray())
+                flush()
+            }
+            val statusLine = socket.getInputStream().bufferedReader().readLine() ?: return -1
+            return statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+        }
     }
 
     private suspend fun ApplicationCall.handleHealth() {
