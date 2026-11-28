@@ -41,6 +41,14 @@ object LogBus {
 
     private val timeFormat = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
 
+    /** 单线程写盘队列；满了就丢日志，绝不反向阻塞调用方线程。 */
+    private val fileWriter = java.util.concurrent.ThreadPoolExecutor(
+        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue(2_000),
+        { r -> Thread(r, "mimir-log-writer").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.DiscardPolicy(),
+    )
+
     fun attachFileSink(file: java.io.File) {
         runCatching {
             file.parentFile?.mkdirs()
@@ -56,12 +64,12 @@ object LogBus {
             LogLevel.ERROR -> Log.e(TAG, render(entry))
         }
         _entries.update { current -> (listOf(entry) + current).take(MAX_ENTRIES) }
-        logFile?.let { file ->
-            runCatching {
-                val line = "${timeFormat.format(java.util.Date(entry.time))} ${entry.level} ${render(entry)}\n"
-                file.appendText(line)
-            }
-        }
+        // 落盘必须异步：日志文件在 /sdcard（FUSE）上，App 进后台后写操作可能长时间阻塞。
+        // 以前是同步 appendText，一旦卡住就同时拖死 accept 循环和看门狗（真机复现过：
+        // 端口在听、没有任何 accept、日志也不再增长）。
+        val file = logFile ?: return
+        val line = "${timeFormat.format(java.util.Date(entry.time))} ${entry.level} ${render(entry)}\n"
+        runCatching { fileWriter.execute { runCatching { file.appendText(line) } } }
     }
 
     fun info(summary: String, sourceIp: String? = null, tool: String? = null, backend: String? = null) {
