@@ -62,7 +62,6 @@ fun StatusScreen() {
 
     val running by GatewayState.running.collectAsState()
     val backend by GatewayState.backendLabel.collectAsState()
-    val backendDetail by GatewayState.backendDetail.collectAsState()
     val sessionCount by GatewayState.sessionCount.collectAsState()
     val callCount by GatewayState.callCount.collectAsState()
     val connectionCount by GatewayState.connectionCount.collectAsState()
@@ -123,7 +122,7 @@ fun StatusScreen() {
                 HorizontalDivider()
                 MetricRow("监听地址", bindAddressText(running, settings.bindLan, settings.port))
                 MetricRow("可用地址", usableAddresses(running, settings.bindLan, settings.port, settings.subnets, settings.allowLoopback))
-                MetricRow("当前后端", if (backendDetail.isBlank()) backend else "$backend（$backendDetail）")
+                MetricRow("当前后端", backend)
                 val listen = listenStatus(httpSelfCheck, running, settings.port)
                 MetricRow(
                     "实际监听",
@@ -387,8 +386,7 @@ private fun bindAddressText(running: Boolean, bindLan: Boolean, port: Int): Stri
 /**
  * 对外可连地址：列出所有非回环 IPv4 网卡地址；局域网未开启时只有回环。
  *
- * 每个地址都标出「客户端从同一网段来会不会被白名单拒绝」——只列地址不列准入结果，
- * 会出现「照着可用地址去配，连上来却是 403」的矛盾。
+ * 只列白名单准入的地址，避免「照着可用地址去配，连上来却是 403」。
  */
 private fun usableAddresses(
     running: Boolean,
@@ -408,13 +406,11 @@ private fun usableAddresses(
             .mapNotNull { it.hostAddress }
             .filterNot { it.startsWith("169.254.") }
             .distinct()
-            .map { addr ->
-                val allowed = runCatching { whitelist.allows(addr) }.getOrDefault(false)
-                if (allowed) "$addr:$port" else "$addr:$port（网段未在白名单，连上会 403）"
-            }
+            .filter { addr -> runCatching { whitelist.allows(addr) }.getOrDefault(false) }
+            .map { "$it:$port" }
             .toList()
     }.getOrDefault(emptyList())
-    return if (addresses.isEmpty()) "无（未连接 WiFi？）" else addresses.joinToString("、")
+    return if (addresses.isEmpty()) "无（网段不在白名单）" else addresses.joinToString("、")
 }
 
 private data class ListenUi(val text: String, val error: Boolean?)
