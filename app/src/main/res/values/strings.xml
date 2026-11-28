@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Heimdall</string>
+    <string name="app_name">Mimir</string>
     <string name="notification_channel_name">网关运行状态</string>
     <string name="notification_channel_desc">前台服务常驻通知，用于保持网关在后台运行</string>
-    <string name="notification_title">Heimdall 运行中</string>
+    <string name="notification_title">Mimir 运行中</string>
 </resources>

@@ -1,4 +1,4 @@
-# Heimdall — Android 整机 MCP 网关 设计文档
+# Mimir — Android 整机 MCP 网关 设计文档
 
 - 英文名：Heimdall
 - 包名：`io.github.jiang990.heimdall`

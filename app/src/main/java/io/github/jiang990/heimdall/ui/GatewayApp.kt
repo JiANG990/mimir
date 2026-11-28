@@ -1,3 +1,4 @@
+
 package io.github.jiang990.heimdall.ui
 
 import androidx.compose.foundation.layout.Column
@@ -15,8 +16,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.github.jiang990.heimdall.R
 
 /**
  * 三页容器。M1 只用 TabRow，不引入 navigation-compose，减少依赖。
@@ -34,7 +37,7 @@ fun GatewayApp() {
                 .navigationBarsPadding(),
         ) {
             Text(
-                text = "Heimdall",
+                text = stringResource(R.string.app_name),
                 style = MaterialTheme.typography.headlineSmall,
                 modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 4.dp),
             )

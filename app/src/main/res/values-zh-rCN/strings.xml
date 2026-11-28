@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Heimdall</string>
-    <string name="notification_title">Heimdall 运行中</string>
+    <string name="app_name">Mimir</string>
+    <string name="notification_title">Mimir 运行中</string>
 </resources>
