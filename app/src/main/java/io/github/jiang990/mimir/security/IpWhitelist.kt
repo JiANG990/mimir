@@ -10,7 +10,9 @@ import java.net.InetAddress
  * - 拒绝 /0（等于放行整个互联网）；
  * - 归一化网络地址、去重、最多 [MAX_RULES] 条；
  * - 匹配只使用 TCP peer address，**本类不接触任何 HTTP 头**（尤其 X-Forwarded-For）。
- * - 回环地址按设置免检。
+ * - 回环地址按设置免检；
+ * - **本机自身网卡地址**（热点网关、WLAN 地址等）视为本地连接，同样免检：
+ *   它们不写进白名单（路由器 DHCP 会变），而是每次判断时从网卡实时取。
  */
 class IpWhitelist private constructor(
     private val rules: List<Rule>,
@@ -40,9 +42,16 @@ class IpWhitelist private constructor(
      */
     fun allows(rawIp: String): Boolean {
         val address = parseAddress(rawIp) ?: return false
-        if (allowLoopback && isLoopback(address)) return true
+        if (allowLoopback && (isLoopback(address) || isSelfAddress(address))) return true
         return rules.any { it.matches(address) }
     }
+
+    /** 本机自身地址（含热点 172.19.0.1 这类网关地址）。 */
+    private fun isSelfAddress(address: InetAddress): Boolean = runCatching {
+        java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+            .flatMap { java.util.Collections.list(it.inetAddresses) }
+            .any { it.hostAddress == address.hostAddress }
+    }.getOrDefault(false)
 
     data class BuildResult(
         val whitelist: IpWhitelist,
