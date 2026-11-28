@@ -4,6 +4,7 @@ import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -26,11 +27,18 @@ object NetTool : MimirTool {
 
     override val name: String = "net"
     override val description: String =
-        "读取系统网络事实：links=网卡列表（含 tun0/utun 是否存在），routes=路由表，" +
-            "dns=DNS 配置，conns=TCP 连接表（ss 不可用时解析 /proc/net/tcp）。结构化 JSON，已裁剪。"
+        "读取系统网络事实，只读。参数 target 四选一：" +
+            "target=links 网卡列表（含 tun0/utun 是否存在）、" +
+            "target=routes 路由表、" +
+            "target=dns DNS 配置（3 秒上限，取不到返回 degraded）、" +
+            "target=conns TCP 连接表（ss 不可用时解析 /proc/net/tcp）。" +
+            "输出为结构化 JSON，列表已裁剪；conns 裁剪时给出 returned/total 与 full_output_path。"
     override val pkg: ToolPackage = ToolPackage.APPS
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.NET)
+
+    /** 四个 target 都只读系统状态，不改设备，因此标 readOnlyHint=true。 */
+    override val readOnly: Boolean = true
 
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
@@ -147,7 +155,8 @@ object NetTool : MimirTool {
     // ---- dns ----
 
     private suspend fun dns(ctx: ToolContext): ToolResult {
-        val props = ctx.shell.run("getprop | grep -i dns", 8_000)
+        // DNS 查询本身很容易在受限后端上卡住，单独压到 3 秒；超时不抛错，降级返回已拿到的部分。
+        val props = ctx.shell.run("getprop | grep -i dns", DNS_TIMEOUT_MS)
         val propPattern = Regex("""\[([^\]]+)]\s*:\s*\[([^\]]*)]""")
         val dnsProps = props.stdout.lines().mapNotNull { line ->
             val match = propPattern.find(line) ?: return@mapNotNull null
@@ -156,17 +165,29 @@ object NetTool : MimirTool {
             if (value.isEmpty()) null else "$key=$value"
         }.distinct().take(MAX_DNS_PROPS)
 
-        val resolv = ctx.shell.run("cat /etc/resolv.conf 2>/dev/null", 5_000)
+        val resolv = ctx.shell.run("cat /etc/resolv.conf 2>/dev/null", DNS_TIMEOUT_MS)
         val resolvLines = resolv.stdout.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .take(MAX_RESOLV_LINES)
 
+        val reasons = mutableListOf<String>()
+        if (props.timedOut) reasons.add("getprop 超过 ${DNS_TIMEOUT_MS}ms 未返回")
+        if (props.busy) reasons.add("shell 通道被占用，getprop 未执行")
+        if (resolv.timedOut) reasons.add("读取 /etc/resolv.conf 超过 ${DNS_TIMEOUT_MS}ms 未返回")
+        if (resolv.busy) reasons.add("shell 通道被占用，resolv.conf 未读取")
+        val degraded = reasons.isNotEmpty()
+
         val text = buildJsonObject {
             put("target", "dns")
+            put("degraded", degraded)
+            if (degraded) {
+                put("degraded_reason", reasons.joinToString("；"))
+                put("note", "结果可能不完整：超时只是本工具放弃等待，底层命令可能仍在执行")
+            }
             put("dns_props", buildJsonArray { dnsProps.forEach { add(JsonPrimitive(it)) } })
             put("resolv_conf", buildJsonArray { resolvLines.forEach { add(JsonPrimitive(it)) } })
-            if (dnsProps.isEmpty() && resolvLines.isEmpty()) {
+            if (!degraded && dnsProps.isEmpty() && resolvLines.isEmpty()) {
                 put("note", "没有 dns 属性也没有 /etc/resolv.conf：Android 的 DNS 由 netd 内部管理，需要用 dumpsys connectivity 或 root 才能看到")
             }
         }.toString()
@@ -210,11 +231,17 @@ object NetTool : MimirTool {
             used += size
         }
 
+        val truncated = kept.size < connections.size
+        val fullPath = if (truncated) spillConnections(ctx, source, connections) else null
+
         val text = buildJsonObject {
             put("target", "conns")
             put("source", source)
             put("count", kept.size)
-            put("truncated", kept.size < connections.size)
+            put("returned", kept.size)
+            put("total", connections.size)
+            put("truncated", truncated)
+            put("full_output_path", fullPath?.let { JsonPrimitive(it) } ?: JsonNull)
             put("connections", buildJsonArray {
                 kept.forEach { conn ->
                     add(buildJsonObject {
@@ -300,6 +327,32 @@ object NetTool : MimirTool {
         "0B" to "CLOSING",
     )
 
+    /** 把被裁剪掉的连接全量写到 cacheDir，供调用方按需读取。 */
+    private fun spillConnections(ctx: ToolContext, source: String, all: List<ConnInfo>): String? =
+        try {
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+                .format(java.util.Date())
+            val file = java.io.File(ctx.appContext.cacheDir, "net-conns-$stamp.json")
+            val payload = buildJsonObject {
+                put("target", "conns")
+                put("source", source)
+                put("total", all.size)
+                put("connections", buildJsonArray {
+                    all.forEach { conn ->
+                        add(buildJsonObject {
+                            put("local", conn.local)
+                            put("remote", conn.remote)
+                            put("state", conn.state)
+                        })
+                    }
+                })
+            }.toString()
+            file.writeText(payload)
+            file.absolutePath
+        } catch (t: Throwable) {
+            null
+        }
+
     private const val MAX_LINKS = 30
     private const val MAX_DNS_PROPS = 20
     private const val MAX_RESOLV_LINES = 10
@@ -307,4 +360,7 @@ object NetTool : MimirTool {
 
     /** 结构化列表的总字符预算，保证 JSON 文本留在 8 KiB 内。 */
     private const val CHAR_BUDGET = 6_000
+
+    /** dns 的单条命令上限：DNS 数据小，3 秒拿不到就降级。 */
+    private const val DNS_TIMEOUT_MS = 3_000
 }

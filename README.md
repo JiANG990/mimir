@@ -124,7 +124,7 @@ curl -s http://127.0.0.1:8848/mcp \
 | `logcat` | core | safe | 读日志，支持按行数/过滤/pid |
 | `pkg` | core | sensitive | list/install（支持 url）/uninstall/stop/disable/enable/clear |
 | `screen` | core | sensitive | 截图，返回路径与尺寸，不回 base64 |
-| `input` | core | sensitive | tap/swipe/text/key；非 ASCII 文本请改走 `clipboard` |
+| `input` | core | sensitive | tap/swipe/text/key；非 ASCII 文本请改走 `clipboard_set` |
 | `file` | dev | dangerous | read/write/list/stat/delete，单次读取上限 64 KiB |
 | `settings` | dev | sensitive | system/secure/global 的 get/put |
 | `su_shell` | dev | dangerous | 仅 Root 后端，可指定 cwd |
@@ -132,7 +132,8 @@ curl -s http://127.0.0.1:8848/mcp \
 | `ui` | dev | sensitive | `uiautomator dump` 出节点树 |
 | `env` | dev | safe | SDK/ABI/屏幕密度/locale/机型等环境事实 |
 | `job` | dev | sensitive | 异步长命令，返回 job_id 轮询 |
-| `clipboard` | dev | sensitive | 读写剪贴板；中文输入只能靠它 |
+| `clipboard_get` | dev | sensitive | 读剪贴板（只读，Android 10+ 仅前台可读） |
+| `clipboard_set` | dev | sensitive | 写剪贴板（需批准）；中文输入只能靠它 |
 | `app_info` | dev | safe | 版本/签名/ABI/权限 |
 | `forward` | dev | sensitive | 仅 `list`（本机监听表）；`add/remove` 需电脑侧 adb，如实返回不支持 |
 | `crash` | debug | sensitive | dropbox / anr / tombstone 崩溃摘要，服务端裁剪 |

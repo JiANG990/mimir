@@ -46,7 +46,7 @@ Heimdall 补的就是这一段：让 AI 自己完成「装 → 跑 → 看 → �
 | 包 | 工具 | 默认 |
 |---|---|---|
 | 核心 | `shell` `pkg` `logcat` `screen` `input` | 开 |
-| 开发 | `file` `download` `ui` `env` `job` `clipboard` `app_info` `forward` | 按需 |
+| 开发 | `file` `download` `ui` `env` `job` `clipboard_get` `clipboard_set` `app_info` `forward` | 按需 |
 | 调试 | `crash` `perf` `activity` `monkey` `capture` | 关 |
 | 架构补充 | `net` `wait` `mcp_apps` | 按需 |
 

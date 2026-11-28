@@ -30,7 +30,7 @@
 | `ui` | `uiautomator dump` 出 XML 节点树；AI 按 resource-id 定位比看截图准得多，也省 token |
 | `env` | 返回 SDK/ABI/屏幕密度/locale/型号；AI 写适配代码（dp、字体、布局）的唯一依据 |
 | `job` | 异步执行长命令（构建、抓包、批量安装），返回 `job_id` 轮询；否则 30s 超时必炸 |
-| `clipboard` | **`input text` 不支持中文字符**，中文输入只能 set 剪贴板 + `KEYCODE_PASTE` |
+| `clipboard_get` / `clipboard_set` | **`input text` 不支持中文字符**，中文输入只能 set 剪贴板 + `KEYCODE_PASTE` |
 | `app_info` | versionName/versionCode/签名/ABI/权限，判断装的是不是新版 |
 | `forward` | `adb forward` 端口转发，调试 WebView / 本地服务 |
 | `pkg` 扩展 | `pm clear`（重置测试状态）、`--user 0`、降级安装、split APK |
@@ -44,7 +44,7 @@
 代码编辑在 iPhone 侧完成，构建在 GitHub Actions 完成，**MCP 不承担这两件事**，因此不提供 `git` 工具。本网关只负责四类动作：
 
 ```
-装（download / pkg install） → 跑（shell / am / pkg） → 看（logcat / screen / ui / env / app_info） → 点（input / clipboard）
+装（download / pkg install） → 跑（shell / am / pkg） → 看（logcat / screen / ui / env / app_info） → 点（input / clipboard_set）
 ```
 
 任何要求「在手机上改源码并提交」的场景都不在本版范围内。

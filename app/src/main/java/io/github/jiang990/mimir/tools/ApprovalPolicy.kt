@@ -55,7 +55,8 @@ object ApprovalPolicy {
                 "kill" -> "终止后台任务 ${args.stringOrNull("job_id").orEmpty()}"
                 else -> null
             }
-            "clipboard" -> if (op == "set") "覆盖剪贴板内容" else null
+            "clipboard_get" -> null
+            "clipboard_set" -> "覆盖剪贴板内容"
             "download" -> null
             "screen" -> null
             "forward" -> if (op == "list" || op == null) null else "端口转发操作 $op"

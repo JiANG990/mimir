@@ -59,7 +59,8 @@ class ToolRegistry(
         UiTool,
         EnvTool,
         JobTool,
-        ClipboardTool,
+        ClipboardGetTool,
+        ClipboardSetTool,
         AppInfoTool,
         ForwardTool,
         // 调试 4

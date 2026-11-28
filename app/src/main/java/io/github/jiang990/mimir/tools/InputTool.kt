@@ -15,13 +15,13 @@ import kotlinx.serialization.json.putJsonObject
  * `input`（core / sensitive）——注入点击/滑动/文本/按键（design.md §6.7）。
  *
  * 全部转成 `input tap|swipe|text|keyevent` 命令执行。`input text` 只可靠支持
- * ASCII：含非 ASCII 字符时明确报错并建议改用 `clipboard` 工具（中文输入只能
+ * ASCII：含非 ASCII 字符时明确报错并建议改用 `clipboard_set` 工具（中文输入只能
  * set 剪贴板 + `KEYCODE_PASTE`），不假装成功。
  */
 object InputTool : MimirTool {
 
     override val name: String = "input"
-    override val description: String = "注入点击/滑动/ASCII 文本/按键事件；非 ASCII 文本请改用 clipboard 工具"
+    override val description: String = "注入点击/滑动/ASCII 文本/按键事件；非 ASCII 文本请改用 clipboard_set 工具"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.INPUT)
@@ -110,7 +110,7 @@ object InputTool : MimirTool {
                 if (nonAscii != null) {
                     return ToolResult.error(
                         "input text 仅支持 ASCII，检测到非 ASCII 字符「$nonAscii」；" +
-                            "请改用 clipboard 工具写入剪贴板后发送 KEYCODE_PASTE（input key keyevent=279）",
+                            "请改用 clipboard_set 写入剪贴板后发送 KEYCODE_PASTE（input key keyevent=279）",
                     )
                 }
                 "input text ${quote(text.replace(" ", "%s"))}"

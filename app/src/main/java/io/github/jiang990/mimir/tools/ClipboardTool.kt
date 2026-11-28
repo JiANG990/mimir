@@ -8,23 +8,49 @@ import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
 /**
- * `clipboard`（dev / sensitive）——剪贴板读写（design.md §0.1）。
+ * 剪贴板读写（design.md §0.1），拆成两个工具而不是一个 `op` 开关：
+ *
+ * - `clipboard_get`：纯读，`readOnlyHint=true`，不需要批准；
+ * - `clipboard_set`：覆盖剪贴板，需要在审阅后带批准令牌执行。
+ *
+ * 拆开的理由：调用方按 annotations 判断读写，`op=set` 藏在只读工具里会让闸门失效。
  *
  * 中文/表情只能走「set 剪贴板 + KEYCODE_PASTE」这条路，`input text` 只支持 ASCII。
  * `setPrimaryClip` 必须在主线程；Android 10+ 只有前台应用能读剪贴板，
  * 读不到时返回明确 error，而不是假装空内容。
  */
-object ClipboardTool : MimirTool {
+object ClipboardGetTool : MimirTool {
 
-    override val name: String = "clipboard"
+    override val name: String = "clipboard_get"
     override val description: String =
-        "读写剪贴板：set 写入文本（可再配合 input keyevent 279 粘贴），get 读取当前文本（Android 10+ 仅前台可读）"
+        "读取当前剪贴板文本（Android 10+ 仅前台应用可读，后台调用会返回明确错误）"
+    override val pkg: ToolPackage = ToolPackage.DEV
+    override val risk: RiskLevel = RiskLevel.SENSITIVE
+    override val requiredCaps: Set<Cap> = setOf(Cap.CLIPBOARD)
+    override val readOnly: Boolean = true
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {}
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        val manager = ctx.appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return ToolResult.error("系统没有 ClipboardManager")
+        return ClipboardOps.read(ctx, manager)
+    }
+}
+
+object ClipboardSetTool : MimirTool {
+
+    override val name: String = "clipboard_set"
+    override val description: String =
+        "写入剪贴板文本（支持中文与表情，可再配合 input keyevent 279 粘贴）；会覆盖原内容，需批准"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.CLIPBOARD)
@@ -32,57 +58,37 @@ object ClipboardTool : MimirTool {
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
-            putJsonObject("op") {
-                put("type", "string")
-                put("enum", buildJsonArray {
-                    listOf("get", "set").forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
-                })
-                put("description", "get=读剪贴板 / set=写剪贴板")
-            }
             putJsonObject("text") {
                 put("type", "string")
-                put("description", "set 必填：要写入的文本（支持中文与表情）")
+                put("description", "要写入剪贴板的文本（支持中文与表情）")
             }
         }
-        put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
+        put("required", kotlinx.serialization.json.buildJsonArray {
+            add(kotlinx.serialization.json.JsonPrimitive("text"))
+        })
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
-        val op = args.stringOrNull("op")?.trim()?.lowercase()
-        if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（get|set）")
+        val text = args.stringOrNull("text")
+        if (text == null) return ToolResult.error("缺少参数 text")
         val manager = ctx.appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             ?: return ToolResult.error("系统没有 ClipboardManager")
-
-        return when (op) {
-            "get" -> get(ctx, manager)
-            "set" -> {
-                val text = args.stringOrNull("text")
-                if (text == null) return ToolResult.error("set 需要参数 text")
-                set(manager, text)
-            }
-            else -> ToolResult.error("不支持的 op：$op（可选 get|set）")
-        }
+        return ClipboardOps.write(manager, text)
     }
+}
 
-    private suspend fun get(ctx: ToolContext, manager: ClipboardManager): ToolResult =
+/** 两个剪贴板工具共用的实现。 */
+private object ClipboardOps {
+
+    suspend fun read(ctx: ToolContext, manager: ClipboardManager): ToolResult =
         withContext(Dispatchers.Main) {
             try {
                 if (!manager.hasPrimaryClip()) {
-                    return@withContext ToolResult.ok(
-                        buildJsonObject {
-                            put("text", "")
-                            put("empty", true)
-                        }.toString(),
-                    )
+                    return@withContext emptyResult()
                 }
                 val clip = manager.primaryClip
                 if (clip == null || clip.itemCount == 0) {
-                    return@withContext ToolResult.ok(
-                        buildJsonObject {
-                            put("text", "")
-                            put("empty", true)
-                        }.toString(),
-                    )
+                    return@withContext emptyResult()
                 }
                 val text = clip.getItemAt(0).coerceToText(ctx.appContext)?.toString().orEmpty()
                 ToolResult.ok(
@@ -98,7 +104,7 @@ object ClipboardTool : MimirTool {
             }
         }
 
-    private suspend fun set(manager: ClipboardManager, text: String): ToolResult =
+    suspend fun write(manager: ClipboardManager, text: String): ToolResult =
         withContext(Dispatchers.Main) {
             try {
                 // 必须主线程：ClipboardManager.setPrimaryClip 在子线程调用会产生
@@ -115,4 +121,11 @@ object ClipboardTool : MimirTool {
                 ToolResult.error("写入剪贴板失败：${t.message ?: t.javaClass.simpleName}")
             }
         }
+
+    private fun emptyResult(): ToolResult = ToolResult.ok(
+        buildJsonObject {
+            put("text", "")
+            put("empty", true)
+        }.toString(),
+    )
 }
