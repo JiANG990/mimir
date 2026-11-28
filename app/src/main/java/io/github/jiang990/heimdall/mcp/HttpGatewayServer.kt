@@ -2,6 +2,7 @@ package io.github.jiang990.heimdall.mcp
 
 import android.os.SystemClock
 import android.system.Os
+import android.system.ErrnoException
 import android.system.OsConstants
 import android.system.StructTimeval
 import io.github.jiang990.heimdall.log.LogBus
@@ -80,7 +81,14 @@ class HttpGatewayServer(
             created
         } catch (t: Throwable) {
             socket?.let { runCatching { Os.close(it) } }
-            failStart("【绑定失败】无法在 ${bindAddress.hostAddress}:$port 建立 AF_INET 监听：${errText(t)}")
+            val inUse = (t as? ErrnoException)?.errno == OsConstants.EADDRINUSE
+            failStart(
+                if (inUse) {
+                    "【绑定失败】端口 $port 被占用，请换一个端口"
+                } else {
+                    "【绑定失败】无法在 ${bindAddress.hostAddress}:$port 建立 AF_INET 监听：${errText(t)}"
+                }
+            )
         }
 
         listenFd = fd

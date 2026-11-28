@@ -18,6 +18,13 @@ import kotlinx.coroutines.flow.map
 /** 默认端口：与 design.md 里 Bifrost 的 18080、App MCP 的 18100 错开，便于共存。 */
 const val DEFAULT_GATEWAY_PORT: Int = 8848
 
+/** 允许配置的端口范围（1024 以下需要 root 才能绑定）。 */
+const val MIN_GATEWAY_PORT: Int = 1024
+const val MAX_GATEWAY_PORT: Int = 65535
+
+/** 端口是否合法；UI 与设置层共用，避免静默回退。 */
+fun isValidGatewayPort(port: Int): Boolean = port in MIN_GATEWAY_PORT..MAX_GATEWAY_PORT
+
 /** 设置与令牌共用一个 DataStore 文件，避免同文件多实例异常。 */
 private val Context.mcpdDataStore: DataStore<Preferences> by preferencesDataStore(name = "heimdall")
 
@@ -52,8 +59,11 @@ class SettingsStore(context: Context) {
 
     suspend fun setBindLan(value: Boolean) = dataStore.edit { it[KEY_BIND_LAN] = value }
 
-    suspend fun setPort(port: Int) =
-        dataStore.edit { it[KEY_PORT] = port.coerceIn(1024, 65535) }
+    /** @throws IllegalArgumentException 端口越界（不静默回退到默认值） */
+    suspend fun setPort(port: Int) {
+        require(isValidGatewayPort(port)) { "端口需在 $MIN_GATEWAY_PORT–$MAX_GATEWAY_PORT 之间" }
+        dataStore.edit { it[KEY_PORT] = port }
+    }
 
     /** @param subnets 已归一化、已去重、已截断到 16 条的 CIDR 列表 */
     suspend fun setSubnets(subnets: List<String>) =
@@ -80,7 +90,7 @@ class SettingsStore(context: Context) {
             ?: setOf(ToolPackage.CORE)
         return GatewaySettings(
             bindLan = this[KEY_BIND_LAN] ?: false,
-            port = (this[KEY_PORT] ?: DEFAULT_GATEWAY_PORT).coerceIn(1024, 65535),
+            port = (this[KEY_PORT] ?: DEFAULT_GATEWAY_PORT).coerceIn(MIN_GATEWAY_PORT, MAX_GATEWAY_PORT),
             subnets = (this[KEY_SUBNETS] ?: emptySet()).sorted(),
             allowLoopback = this[KEY_LOOPBACK] ?: true,
             enabledPackages = packages,

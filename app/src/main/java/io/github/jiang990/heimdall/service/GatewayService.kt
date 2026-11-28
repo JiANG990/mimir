@@ -195,6 +195,9 @@ class GatewayService : Service() {
                         LogBus.error("切换后端失败：$message")
                     }
                 }
+                if (previous.port != fresh.port) {
+                    LogBus.info("端口已改为 ${fresh.port}，正在重启监听")
+                }
                 if (previous.bindLan != fresh.bindLan || previous.port != fresh.port) {
                     runCatching { startHttpServer(fresh) }.onFailure { t ->
                         val message = t.message ?: t.javaClass.simpleName
