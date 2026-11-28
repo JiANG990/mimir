@@ -1,5 +1,6 @@
 package io.github.jiang990.heimdall.service
 
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.drawable.Icon
@@ -24,8 +25,7 @@ class GatewayTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        // 锁屏上点击也要生效
-        unlockAndRun {
+        val action = {
             val running = GatewayState.running.value
             if (running) {
                 LogBus.info("磁贴：停止网关")
@@ -37,13 +37,25 @@ class GatewayTileService : TileService() {
             }
             updateTile()
         }
+        // 只有锁屏时才需要先解锁；否则直接执行，避免无谓的系统解锁弹窗
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard?.isKeyguardLocked == true) {
+            unlockAndRun { action() }
+        } else {
+            action()
+        }
     }
 
     private fun updateTile() {
         val tile = qsTile ?: return
-        tile.state = if (GatewayState.running.value) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val running = GatewayState.running.value
+        tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "守桥人"
-        tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_gateway)
+        // 运行/停止用两张图（系统会统一着色，单色图看不出开关）
+        tile.icon = Icon.createWithResource(
+            this,
+            if (running) R.drawable.ic_tile else R.drawable.ic_tile_off,
+        )
         tile.updateTile()
     }
 

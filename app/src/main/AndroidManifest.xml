@@ -47,8 +47,9 @@
         <service
             android:name=".service.GatewayTileService"
             android:exported="true"
-            android:icon="@drawable/ic_tile_gateway"
+            android:icon="@drawable/ic_tile"
             android:label="守桥人"
+            android:directBootAware="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
