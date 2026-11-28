@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 控制中心磁贴图标：圆角外框 + 中间的剑（取自 App 图标）。
+     矢量而非位图：彩虹桥 e7e48ac 的教训是位图缩放后弧线发虚，
+     描边路径在任何密度下都是干净的。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:alpha="0.62"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M7.6,2.6 H16.4 A5,5 0 0 1 21.4,7.6 V16.4 A5,5 0 0 1 16.4,21.4 H7.6 A5,5 0 0 1 2.6,16.4 V7.6 A5,5 0 0 1 7.6,2.6 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.7"
+        android:fillColor="#00000000"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M12,4.4 L12.9,6.3 L12.9,13.6 L11.1,13.6 L11.1,6.3 Z M7.6,13.7 H16.4 V15 H7.6 Z M11.3,15 H12.7 V17.3 H11.3 Z M10.95,18 A1.05,1.05 0 0 1 13.05,18 A1.05,1.05 0 0 1 10.95,18 Z"
+        android:fillColor="#FFFFFFFF" />
+</vector>

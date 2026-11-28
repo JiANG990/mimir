@@ -1,82 +1,83 @@
 #!/usr/bin/env python3
-"""控制中心磁贴图标：复用手游骑士 App 图标的识别特征，按彩虹桥踩坑重绘为
-单色 / 透明底 / 几何化简形，输出 drawable-nodpi 单张 144px。
+"""磁贴图标预览工具。
 
-彩虹桥教训（sfa 仓库）：
-  080ff8f 彩色 30KB 细节图被系统着色成一坨 -> 单色+透明底，压到 ~1KB
-  24ec3c5 24dp 下细节糊 -> 只留「粗弧 + 核心块」
-  e7e48ac 位图缩放边缘发虚 -> 几何重绘
-  998d14a 单色图分不出开关 -> 运行/停止两套
-  d05c... drawable-nodpi 单张 144px，不做多密度
+图标本体是矢量：`app/src/main/res/drawable/ic_tile.xml` 与 `ic_tile_off.xml`，
+XML 是唯一事实来源，改图形只改那两个文件。本脚本只做两件事：
+
+  1. 把 VectorDrawable 的 pathData 抠出来，用 cairosvg 按真实设备像素渲染；
+  2. 拼成「App 图标 / 运行 / 停止」的对比图，方便肉眼验收 24dp 下的辨识度。
+
+彩虹桥（sfa）的结论：24dp 只留粗弧 + 核心块；位图缩放弧线会发虚，所以走矢量。
 """
-import os
+import io
+import re
+import sys
+
+import cairosvg
 from PIL import Image, ImageDraw
 
-OUT = "/root/workspace/mcp-gateway/app/src/main/res/drawable-nodpi"
-BASE = 144       # 几何坐标系（24dp 的设计网格）
-S = 288          # 交付像素：24dp 的 12 倍，任何密度下都够
-
-SS = 8           # 超采样倍数，保证圆角干净
-W, H = BASE * SS, BASE * SS
-
-
-def sc(x, y):
-    return (x * SS, y * SS)
+RES = "/root/workspace/mcp-gateway/app/src/main/res"
+DP = 3                      # 目标设备像素密度（一加15 约 450dpi）
+TILE_DP = 48
+ICON_DP = 24
+Z = 3                       # 预览放大倍数
 
 
-def draw_glyph(color):
-    """144 坐标系。一把竖立的剑，取自 App 图标里的那把。
+def render(xml_path, px=288):
+    src = open(xml_path, encoding="utf-8").read()
+    frame = re.search(r'pathData="(M7\.6[^"]+)"', src).group(1)
+    sword = re.search(r'pathData="(M12,4\.4[^"]+)"', src).group(1)
+    alpha = 0.62 if 'alpha="0.62"' in src else 1.0
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+        'viewBox="0 0 24 24">'
+        f'<g opacity="{alpha}">'
+        f'<path d="{frame}" fill="none" stroke="#fff" stroke-width="1.7" '
+        'stroke-linejoin="round"/>'
+        f'<path d="{sword}" fill="#fff"/></g></svg>'
+    )
+    png = cairosvg.svg2png(bytestring=svg.encode(), output_width=px, output_height=px)
+    return Image.open(io.BytesIO(png)).convert("RGBA")
 
-    彩虹桥的教训是「24dp 只留粗弧 + 核心块」，剑天生就符合：没有细节，
-    只有一条主轴和一根横挡，任何尺寸都不会糊。剑尖朝上（方向感明确），
-    剑身做宽到 14，缩到 72px 仍有 7px，不会断线。
-    """
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
 
-    # 剑尖：三角收锋，顶部略钝一点，避免缩小时被削平
-    d.polygon([sc(x, y) for x, y in [
-        (66, 34), (72, 12), (78, 34),
-    ]], fill=color)
-
-    # 剑身
-    d.rectangle([x * SS for x in (66, 30, 84, 96)], fill=color)
-
-    # 剑格：横档，略向上翘
-    d.polygon([sc(x, y) for x, y in [
-        (36, 104), (40, 94), (108, 94), (112, 104), (108, 110), (40, 110),
-    ]], fill=color)
-
-    # 剑柄
-    d.rectangle([x * SS for x in (67, 110, 85, 128)], fill=color)
-
-    # 剑首
-    d.ellipse([x * SS for x in (64, 126, 88, 144)], fill=color)
-    return img
+def card(icon, bg):
+    tile = TILE_DP * DP
+    c = Image.new("RGBA", (tile, tile), (0, 0, 0, 0))
+    ImageDraw.Draw(c).rounded_rectangle(
+        [0, 0, tile - 1, tile - 1], radius=tile // 4, fill=bg)
+    n = ICON_DP * DP
+    c.alpha_composite(icon.resize((n, n), Image.LANCZOS), ((tile - n) // 2, (tile - n) // 2))
+    return c
 
 
 def main():
-    os.makedirs(OUT, exist_ok=True)
-    white = (255, 255, 255, 255)
-    dim = (255, 255, 255, 160)
+    on = render(f"{RES}/drawable/ic_tile.xml")
+    off = render(f"{RES}/drawable/ic_tile_off.xml")
+    tile = TILE_DP * DP
+    cells = [
+        ("运行", card(on, (38, 44, 56, 255))),
+        ("停止", card(off, (30, 32, 38, 255))),
+        ("原图", on.resize((tile, tile), Image.LANCZOS)),
+    ]
+    app = Image.open(f"{RES}/mipmap-xxxhdpi/ic_launcher.png").convert("RGBA")
 
-    run = draw_glyph(white).resize((S, S), Image.LANCZOS)
-    off = draw_glyph(dim).resize((S, S), Image.LANCZOS)
+    pad, label = 18, 24
+    w = pad + (len(cells) + 1) * (tile * Z + pad)
+    h = pad + label + tile * Z + pad
+    out = Image.new("RGBA", (w, h), (22, 24, 30, 255))
+    d = ImageDraw.Draw(out)
 
-    run.save(os.path.join(OUT, "ic_tile.png"), optimize=True)
-    off.save(os.path.join(OUT, "ic_tile_off.png"), optimize=True)
+    out.alpha_composite(app.resize((tile * Z, tile * Z), Image.LANCZOS), (pad, pad + label))
+    d.text((pad + 3, pad + 5), "App 图标", fill=(228, 231, 238, 255))
+    for i, (name, c) in enumerate(cells):
+        x = pad + (i + 1) * (tile * Z + pad)
+        out.alpha_composite(c.resize((tile * Z, tile * Z), Image.LANCZOS), (x, pad + label))
+        d.text((x + 3, pad + 5), name, fill=(228, 231, 238, 255))
 
-    # 自检：缩到 24dp 后是否还认得出（同时铺深底/浅底）
-    for name, icon in (("on", run), ("off", off)):
-        for label, bg in (("dark", (40, 40, 40, 255)), ("light", (235, 235, 235, 255))):
-            base = Image.new("RGBA", (24, 24), bg)
-            base.alpha_composite(icon.resize((24, 24), Image.LANCZOS))
-            base.resize((24 * 8, 24 * 8), Image.NEAREST).save(f"/tmp/tile_{name}_{label}.png")
-
-    for f in ("ic_tile.png", "ic_tile_off.png"):
-        p = os.path.join(OUT, f)
-        print(f, os.path.getsize(p), "bytes")
+    dst = "/sdcard/Download/DSH-Go/tile-design-preview.png"
+    out.save(dst)
+    print(dst, out.size)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
