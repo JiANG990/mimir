@@ -156,7 +156,7 @@ class HttpGatewayServer(
             val fd = listenFd ?: return
             val accepted = try {
                 // accept 的 peerAddress 只是出参占位；真正的 peer IP 用 getpeername 取
-                Os.accept(fd, InetSocketAddress())
+                Os.accept(fd, InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
             } catch (t: Throwable) {
                 if (!running) return
                 LogBus.warn("accept 失败：${errText(t)}")
@@ -178,7 +178,7 @@ class HttpGatewayServer(
                     fd,
                     OsConstants.SOL_SOCKET,
                     OsConstants.SO_RCVTIMEO,
-                    StructTimeval(15, 0),
+                    StructTimeval.fromMillis(15_000),
                 )
             }
             // peer IP 一律取自 TCP 层，绝不读代理头
