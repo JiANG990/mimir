@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  为什么允许明文 HTTP：
+  1. v1 明确不做 HTTPS / 自签证书（docs/design.md §1 非目标、§4.4），局域网内走明文；
+  2. Android 9（API 28）起默认拒绝 cleartext，不显式放行会导致客户端完全连不上（design.md §10 风险表）；
+  3. 安全性不依赖 TLS，而由三层中间件兜底：
+     网段白名单（TCP peer address）→ Bearer 令牌（常量时间比较）→ 限速与失败冷却（design.md §4）。
+  注意：这里放行的是出站/入站明文能力，不改变「只监听回环或局域网」的绑定策略。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

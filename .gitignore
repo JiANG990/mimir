@@ -1,0 +1,25 @@
+# Android / Gradle
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# 构建产物
+app/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# 不提交 wrapper jar（CI 用 gradle 命令）
+gradle/wrapper/gradle-wrapper.jar
+
+# 日志 / 临时文件
+*.log
+.dsh-switchman/

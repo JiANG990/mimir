@@ -1,0 +1,146 @@
+# Heimdall（守桥人）
+
+Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器，把 shell、日志、截图、输入等整机能力暴露给局域网内的 MCP 客户端（例如 iPhone 上的 Claude Code / MCP 客户端），用于「远程开发 Android App」的闭环。
+
+> 本仓库当前是 **M1 骨架**：前台服务 + Ktor MCP 服务 + 传输/安全三层中间件 + Root 后端 + 2 个真实工具。完整设计见 [docs/design.md](docs/design.md)。
+
+## M1 已实现
+
+- `GatewayService` 前台服务（`specialUse`、`START_STICKY`、partial wakelock），启动/停止、开机 best-effort 恢复
+- Ktor 3.0.1 + CIO 的 Streamable HTTP（`POST /mcp`），实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `ping`
+- `Mcp-Session-Id` 会话（30 分钟过期、最多 32 个、重置令牌清空全部会话）
+- 安全三层：网段白名单（TCP peer address，不读 `X-Forwarded-For`，未命中 403 无 body）→ 限速 60 req/min/IP → Bearer 令牌（Keystore AES-GCM 加密存储、常量时间比较）；连续 5 次 401 冷却 10 分钟（期间 403）
+- 特权后端：Root（libsu，uid 0）自动探测；Shizuku 为 M5 占位；无特权降级受限档
+- 工具：`shell` 与 `logcat` 真正可用；其余 20 个为占位文件（见下）
+- Compose 三页：状态 / 令牌与连接信息 / 日志；日志脱敏（`key`/`password`/`token` → `***`，参数截断 200 字符）
+
+## 目录结构
+
+```
+mcp-gateway/
+├── app/src/main/java/io/github/jiang990/heimdall/
+│   ├── MainActivity.kt
+│   ├── HeimdallApp.kt                 # Application：DataStore / TokenStore / libsu 初始化
+│   ├── ui/                        # Compose 三页
+│   ├── service/                   # GatewayService、BootReceiver
+│   ├── mcp/                       # JsonRpc、McpServer、SessionStore、HttpGatewayServer
+│   ├── security/                  # TokenStore、IpWhitelist、RateLimiter、Redactor
+│   ├── privilege/                 # PrivBackend、Root/Shizuku/Restricted、BackendManager
+│   ├── shell/                     # ShellRunner（懒加载、超时、串行化、异常归一）
+│   ├── tools/                     # ToolRegistry + 每个工具一个文件
+│   ├── settings/                  # DataStore 设置
+│   ├── log/                       # 内存日志
+│   ├── net/                       # 局域网 IP 探测（仅用于展示）
+│   └── state/                     # 服务 → UI 的共享 StateFlow
+├── docs/design.md
+└── .github/workflows/build.yml
+```
+
+## 构建
+
+本机（手机上的 proot Ubuntu）**没有 Android SDK，不编译**；构建统一走 GitHub Actions。
+
+- CI：push 到 `main` 或手动触发 `build` workflow，产物为 `heimdall-debug-apk` artifact（可在 Actions 页下载）。
+- 本地构建（有 Android SDK 的机器）：
+
+```bash
+export ANDROID_HOME=$HOME/Android/Sdk
+gradle assembleDebug        # 仓库不提交 wrapper jar，用 Gradle 8.9+ 命令行
+```
+
+要求：JDK 17、Android SDK Platform 35、Build-Tools 35.x。AGP 8.7.3 / Kotlin 2.0.21 / Compose BOM 2024.10.00。
+
+## 安装
+
+```bash
+adb install -r app-debug.apk
+```
+
+或把 APK 传到手机后直接点开安装（需允许「安装未知应用」）。
+
+## 使用
+
+1. 打开 App，授予通知权限；
+2. Root 设备会弹一次 su 授权（KernelSU / Magisk），授权后状态页显示「当前后端 Root」；
+3. 点「状态」页开关启动网关。默认**仅本机**监听 `127.0.0.1:8848`；
+4. 在「令牌」页：
+   - 复制令牌 / 复制 MCP 客户端配置；
+   - 需要 iPhone 连接时，把「监听范围」切到局域网（`0.0.0.0:8848`），并在「网段白名单」里加当前 WiFi 网段（如 `192.168.31.0/24`），保存后立即生效（监听档位变化会自动重启 HTTP）。
+5. 白名单为空时，局域网请求一律 403；回环地址默认免检（可在页面关闭）。
+
+### MCP 客户端配置示例
+
+把 `<手机IP>`、`<token>` 换成实际值（App「令牌」页可一键复制）：
+
+```json
+{
+  "mcpServers": {
+    "heimdall": {
+      "type": "http",
+      "url": "http://<手机IP>:8848/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+### curl 手动验证
+
+```bash
+# 1. initialize：响应头里会返回 Mcp-Session-Id
+curl -i -s http://127.0.0.1:8848/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+
+# 2. tools/list（把 <sid> 换成上一步响应头里的 Mcp-Session-Id）
+curl -s http://127.0.0.1:8848/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Mcp-Session-Id: <sid>' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+
+# 3. tools/call
+curl -s http://127.0.0.1:8848/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Mcp-Session-Id: <sid>' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell","arguments":{"cmd":"id","timeout_ms":5000}}}'
+```
+
+通知 `notifications/initialized` 返回 HTTP 202 空 body；无效/过期会话返回 404（客户端应重新 `initialize`）。
+
+## 工具状态（M1）
+
+| 工具 | 能力包 | 风险 | 状态 |
+|---|---|---|---|
+| `shell` | core | dangerous | ✅ 已实现 |
+| `logcat` | core | safe | ✅ 已实现 |
+| `pkg` `screen` `input` | core | — | 占位（M4） |
+| `file` `settings` `su_shell` `download` `ui` `env` `job` `clipboard` `app_info` | dev | — | 占位（M4） |
+| `forward` | dev | — | 占位（M6） |
+| `crash` `perf` `activity` `monkey` | debug | — | 占位（M5） |
+| `net` `wait` | apps | — | 占位（M5） |
+| `mcp_apps` | apps | — | 占位（M6） |
+
+占位工具**默认不进入 `tools/list`**，避免客户端调用必然失败（`ToolRegistry.exposeUnimplemented = false`）。
+需要在 M1 验证「22 个工具按能力包过滤」时，把它改成 `true`：占位工具会按包出现，调用返回清晰的 `isError`。
+
+默认只启用 `core` 能力包；能力包开关的 UI 在 M4（`SettingsStore.setEnabledPackages` 已就绪）。
+
+## 安全说明
+
+- **白名单只认 TCP peer address**：`X-Forwarded-For` / `X-Real-IP` 完全不参与判定；未命中返回 403 且无响应体。
+- **令牌**：256-bit 随机、Base64URL 无填充；Android Keystore AES-256-GCM 加密后落 DataStore；比较用 `MessageDigest.isEqual`（常量时间）；重置即清空全部会话。
+- **限速**：每 IP 60 req/min 滑动窗口；连续 5 次 401 冷却 10 分钟，冷却期间 403 并记红日志。
+- **明文 HTTP**：v1 明确不做 TLS（见 `network_security_config.xml` 注释），安全性由上述三层兜底；仅在可信局域网使用，不要暴露到公网。
+- **日志脱敏**：工具参数中敏感字段替换 `***`，其余截断 200 字符；不记录令牌明文。
+
+## 已知限制 / 后续里程碑
+
+- 无法在手机端编译，构建只走 CI；
+- Shizuku 后端是 M5 占位，当前一律不注册工具；
+- ADB 后端（M6）、受限档无障碍/录屏（M7）、SSE 与 artifact 句柄（M8）、BLE（M9）均未开始；
+- `ShellRunner` 超时依赖 libsu 的阻塞调用，超时后旧命令可能仍在设备上运行（M2 改进）。

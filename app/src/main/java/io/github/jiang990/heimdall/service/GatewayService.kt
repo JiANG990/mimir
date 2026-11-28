@@ -1,0 +1,315 @@
+package io.github.jiang990.heimdall.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import io.github.jiang990.heimdall.BuildConfig
+import io.github.jiang990.heimdall.MainActivity
+import io.github.jiang990.heimdall.HeimdallApp
+import io.github.jiang990.heimdall.R
+import io.github.jiang990.heimdall.log.LogBus
+import io.github.jiang990.heimdall.mcp.HttpGatewayServer
+import io.github.jiang990.heimdall.mcp.McpServer
+import io.github.jiang990.heimdall.mcp.SessionStore
+import io.github.jiang990.heimdall.net.NetInfo
+import io.github.jiang990.heimdall.privilege.BackendManager
+import io.github.jiang990.heimdall.security.IpWhitelist
+import io.github.jiang990.heimdall.settings.GatewaySettings
+import io.github.jiang990.heimdall.shell.ShellRunner
+import io.github.jiang990.heimdall.state.GatewayState
+import io.github.jiang990.heimdall.tools.ToolRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+/**
+ * 前台服务（design.md §7）：持有 Ktor server、partial wakelock、后端探测与工具目录。
+ *
+ * - `START_STICKY`：被系统杀掉后尽量拉起；
+ * - 绑定地址由设置决定：仅本机 → 127.0.0.1，局域网 → 0.0.0.0；
+ * - 设置热更新：白名单立即生效，监听档位/端口变化时重启 HTTP；
+ * - 令牌重置：清空所有 MCP 会话。
+ */
+class GatewayService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val sessions = SessionStore()
+
+    private var startJob: Job? = null
+    private var httpServer: HttpGatewayServer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private lateinit var app: HeimdallApp
+    private lateinit var backendManager: BackendManager
+    private lateinit var shellRunner: ShellRunner
+    private lateinit var registry: ToolRegistry
+    private lateinit var mcpServer: McpServer
+
+    @Volatile
+    private var settingsSnapshot = GatewaySettings()
+
+    @Volatile
+    private var currentWhitelist: IpWhitelist = IpWhitelist.empty()
+
+    @Volatile
+    private var shuttingDown = false
+
+    @Volatile
+    private var collectorsStarted = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        app = application as HeimdallApp
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            scope.launch { stopGatewayByUser() }
+            return START_NOT_STICKY
+        }
+        // 必须在 5 秒内进入前台；真正的初始化放到后台协程
+        startForegroundCompat(buildNotification("正在启动…"))
+        ensureStarted()
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        shuttingDown = true
+        httpServer?.stop()
+        httpServer = null
+        releaseWakeLock()
+        if (::backendManager.isInitialized) backendManager.shutdown()
+        GatewayState.reset()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun ensureStarted() {
+        if (startJob?.isActive == true) return
+        startJob = scope.launch {
+            try {
+                startGateway()
+            } catch (t: Throwable) {
+                val message = t.message ?: t.javaClass.simpleName
+                GatewayState.lastError.value = message
+                LogBus.error("网关启动失败：$message")
+                updateNotification("启动失败：$message")
+            }
+        }
+    }
+
+    private suspend fun startGateway() {
+        shuttingDown = false
+        settingsSnapshot = app.settings.snapshot()
+        currentWhitelist = IpWhitelist.build(settingsSnapshot.subnets, settingsSnapshot.allowLoopback).whitelist
+        app.settings.setLastRunning(true)
+
+        // 先确保令牌可用，再开服务；否则首个请求必然 401
+        app.tokenStore.initialize()
+
+        backendManager = BackendManager(this)
+        shellRunner = ShellRunner { backendManager.current.value }
+        registry = ToolRegistry(
+            appContext = this,
+            backendProvider = { backendManager.current.value },
+            enabledPackagesProvider = { settingsSnapshot.enabledPackages },
+            shellRunner = shellRunner,
+        )
+        mcpServer = McpServer(registry, sessions, BuildConfig.VERSION_NAME)
+
+        val backend = backendManager.detect()
+        GatewayState.backendLabel.value = backend?.level?.label ?: "未知"
+        GatewayState.backendDetail.value = backendManager.message.value
+
+        startHttpServer(settingsSnapshot)
+        startCollectors()
+        acquireWakeLock()
+
+        GatewayState.running.value = true
+        GatewayState.lastError.value = null
+        updateNotification()
+        LogBus.info("网关已启动：${GatewayState.listenAddress.value}，后端 ${GatewayState.backendLabel.value}")
+    }
+
+    private fun startHttpServer(settings: GatewaySettings) {
+        httpServer?.stop()
+        val bindHost = if (settings.bindLan) "0.0.0.0" else "127.0.0.1"
+        val displayHost = if (settings.bindLan) (NetInfo.localIpv4() ?: "0.0.0.0") else "127.0.0.1"
+        val server = HttpGatewayServer(
+            host = bindHost,
+            port = settings.port,
+            tokenStore = app.tokenStore,
+            whitelistProvider = { currentWhitelist },
+            sessions = sessions,
+            mcp = mcpServer,
+        )
+        server.start()
+        httpServer = server
+        GatewayState.listenAddress.value = "$displayHost:${settings.port}"
+        if (settings.bindLan && currentWhitelist.isEmpty) {
+            LogBus.warn("已开启局域网监听但白名单为空：除回环地址外的请求都会被 403")
+        }
+    }
+
+    private fun startCollectors() {
+        if (collectorsStarted) return
+        collectorsStarted = true
+        // 设置热更新
+        scope.launch {
+            app.settings.settings.collect { fresh ->
+                val previous = settingsSnapshot
+                settingsSnapshot = fresh
+                currentWhitelist = IpWhitelist.build(fresh.subnets, fresh.allowLoopback).whitelist
+                if (shuttingDown) return@collect
+                if (previous.bindLan != fresh.bindLan || previous.port != fresh.port) {
+                    runCatching { startHttpServer(fresh) }.onFailure { t ->
+                        val message = t.message ?: t.javaClass.simpleName
+                        GatewayState.lastError.value = "重启监听失败：$message"
+                        LogBus.error("重启监听失败：$message")
+                    }
+                }
+                updateNotification()
+            }
+        }
+        // 令牌重置 → 踢掉全部会话
+        scope.launch {
+            var lastToken: String? = null
+            app.tokenStore.token.collect { current ->
+                if (current != null && lastToken != null && current != lastToken) {
+                    sessions.clear()
+                    GatewayState.sessionCount.value = 0
+                    LogBus.warn("令牌已重置，所有 MCP 会话已失效")
+                }
+                lastToken = current
+            }
+        }
+        // 后端变化（M1 只在启动时探测一次，通道保留给后续里程碑）
+        scope.launch {
+            backendManager.current.collect { backend ->
+                if (backend != null) {
+                    GatewayState.backendLabel.value = backend.level.label
+                    GatewayState.backendDetail.value = backendManager.message.value
+                    updateNotification()
+                }
+            }
+        }
+    }
+
+    private suspend fun stopGatewayByUser() {
+        shuttingDown = true
+        runCatching { app.settings.setLastRunning(false) }
+        httpServer?.stop()
+        httpServer = null
+        releaseWakeLock()
+        sessions.clear()
+        if (::backendManager.isInitialized) backendManager.shutdown()
+        GatewayState.reset()
+        LogBus.info("网关已停止")
+        stopSelf()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val powerManager = getSystemService(PowerManager::class.java) ?: return
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "heimdall:gateway").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { lock ->
+            if (lock.isHeld) runCatching { lock.release() }
+        }
+        wakeLock = null
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(contentIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    private fun updateNotification(text: String? = null) {
+        val body = text ?: buildString {
+            append(GatewayState.listenAddress.value ?: "未监听")
+            append(" · 后端 ")
+            append(GatewayState.backendLabel.value)
+        }
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification(body))
+        }
+    }
+
+    companion object {
+        const val ACTION_START = "io.github.jiang990.heimdall.action.START"
+        const val ACTION_STOP = "io.github.jiang990.heimdall.action.STOP"
+
+        private const val CHANNEL_ID = "gateway"
+        private const val NOTIFICATION_ID = 8848
+
+        fun start(context: Context) {
+            val intent = Intent(context, GatewayService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, GatewayService::class.java).setAction(ACTION_STOP)
+            try {
+                context.startService(intent)
+            } catch (t: Throwable) {
+                // 后台限制导致无法启动服务时，直接 stopService 兜底（不会写 lastRunning）
+                context.stopService(Intent(context, GatewayService::class.java))
+            }
+        }
+    }
+}

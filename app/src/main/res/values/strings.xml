@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 英文名 Heimdall；中文显示名「守桥人」放在 values-zh-rCN 的覆盖项里 -->
+    <string name="app_name">Heimdall</string>
+    <string name="app_name_zh">守桥人</string>
+    <string name="notification_channel_name">网关运行状态</string>
+    <string name="notification_channel_desc">前台服务常驻通知，用于保持网关在后台运行</string>
+    <string name="notification_title">Heimdall 运行中</string>
+</resources>
