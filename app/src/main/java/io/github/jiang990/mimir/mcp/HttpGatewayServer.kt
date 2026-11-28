@@ -133,18 +133,20 @@ class HttpGatewayServer(
     private fun openListeningSocket(address: Inet4Address): ServerSocket {
         // 用 java.net.ServerSocket 而不是裸 Os.socket：它的 close() 走
         // IoBridge.closeAndSignalBlockedThreads，能真正唤醒阻塞中的 accept()，
-        // 裸 fd 的 Os.close() 唤不醒（监听表看着正常、线程却永远卡住，客户端握手超时）。
+        // 裸 fd 的 Os.close() 唤不醒，监听表看着正常、线程却永远卡住。
+        //
+        // 与彩虹桥一致用构造器一步 bind（port, backlog, addr）：先 new 再设属性再 bind 的写法
+        // 在这台机器上会建出 IPv6 双栈监听（ss 显示 `*:port`），IPv4 客户端走 v4-mapped
+        // 子连接，SYN-ACK 发不回去，卡在 SYN_RECV、客户端一直超时。
         var lastError: Throwable? = null
         repeat(2) { attempt ->
             try {
-                val socket = ServerSocket()
-                socket.reuseAddress = true
-                socket.bind(InetSocketAddress(address, port), 64)
-                val family = if (socket.localSocketAddress is InetSocketAddress) {
-                    val local = socket.localSocketAddress as InetSocketAddress
-                    if (local.address is Inet4Address) "AF_INET" else "AF_INET6(${local.address?.hostAddress})"
-                } else {
-                    "未知"
+                val socket = ServerSocket(port, BACKLOG, address)
+                val local = socket.localSocketAddress as? InetSocketAddress
+                val family = when (val a = local?.address) {
+                    is Inet4Address -> "AF_INET"
+                    null -> "未知"
+                    else -> "AF_INET6(${a.hostAddress})"
                 }
                 LogBus.info("bind 成功：${address.hostAddress}:$port（ServerSocket，$family）")
                 return socket
@@ -652,6 +654,9 @@ class HttpGatewayServer(
         t?.message ?: t?.javaClass?.simpleName ?: "未知错误"
 
     companion object {
+        /** 与彩虹桥一致的 accept backlog。 */
+        private const val BACKLOG = 64
+
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
 
