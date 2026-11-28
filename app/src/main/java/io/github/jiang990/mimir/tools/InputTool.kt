@@ -38,9 +38,18 @@ object InputTool : MimirTool {
         // 只校验枚举是不够的：op 对应的必填参数缺了，签发的令牌就是一张空头支票
         fun num(k: String): Int? = args.intOrNull(k)
         when (op) {
-            "tap" -> if (num("x") == null || num("y") == null) return "op=tap 需要参数 x 与 y"
-            "swipe" -> if (num("x") == null || num("y") == null || num("x2") == null || num("y2") == null) {
-                return "op=swipe 需要参数 x、y、x2、y2"
+            "tap" -> {
+                val x = num("x") ?: return "op=tap 需要参数 x 与 y"
+                val y = num("y") ?: return "op=tap 需要参数 x 与 y"
+                ScreenMetrics.check(x, y)?.let { return it }
+            }
+            "swipe" -> {
+                val x = num("x") ?: return "op=swipe 需要参数 x、y、x2、y2"
+                val y = num("y") ?: return "op=swipe 需要参数 x、y、x2、y2"
+                val x2 = num("x2") ?: return "op=swipe 需要参数 x、y、x2、y2"
+                val y2 = num("y2") ?: return "op=swipe 需要参数 x、y、x2、y2"
+                ScreenMetrics.check(x, y)?.let { return it }
+                ScreenMetrics.check(x2, y2)?.let { return it }
             }
             "text" -> if (args.stringOrNull("text").isNullOrBlank()) return "op=text 需要参数 text（非空）"
             "key" -> if (num("keyevent") == null) return "op=key 需要参数 keyevent（整数，如 3=HOME）"

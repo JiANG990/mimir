@@ -105,14 +105,23 @@ object UndoStore {
                     }
                     "delete" -> {
                         val path = args.stringOrNull("path")?.trim().orEmpty()
-                        val f = File(path)
+                        // 目录不能用 java.io 判定（应用身份看不到 root 路径），统一走特权通道
+                        val isDir = PrivilegedFs.isDir(ctx, path)
+                        val exists = isDir || PrivilegedFs.exists(ctx, path)
+                        val bytes = when {
+                            !exists -> 0L
+                            isDir -> PrivilegedFs.duBytes(ctx, path)
+                            else -> PrivilegedFs.size(ctx, path)
+                        }
                         buildJsonObject {
-                            put("operation", "删除")
+                            put("operation", if (isDir) "删除目录（不可回滚）" else "删除文件")
                             put("path", path)
-                            put("exists", f.exists())
-                            put("is_dir", f.isDirectory)
-                            put("size", if (f.isFile) f.length() else 0L)
-                            put("reversible", true)
+                            put("exists", exists)
+                            put("is_dir", isDir)
+                            put("size_bytes", bytes)
+                            // 目录删除无法整体快照，不能给审阅者 reversible:true 的错觉
+                            put("reversible", !isDir)
+                            if (isDir) put("rollback_limitation", "目录不可整体快照（当前 $bytes 字节），删除后无法恢复")
                         }
                     }
                     else -> null
@@ -156,6 +165,24 @@ object UndoStore {
                     put("op", op)
                     put("reversible", false)
                     put("rollback_limitation", "点击/输入可能触发发送、支付、删除等不可逆业务动作")
+                }
+                "clipboard_set" -> buildJsonObject {
+                    put("operation", "覆盖剪贴板（无快照能力）")
+                    put("length", args.stringOrNull("text")?.length ?: 0)
+                    put("reversible", false)
+                    put("rollback_limitation", "不备份剪贴板原文，覆盖后无法还原")
+                }
+                "monkey" -> buildJsonObject {
+                    put("operation", "随机点击（无快照能力）")
+                    put("package", args.stringOrNull("package").orEmpty())
+                    put("reversible", false)
+                    put("rollback_limitation", "随机点击可能触发发送、支付、删除等不可逆业务动作")
+                }
+                "job" -> buildJsonObject {
+                    put("operation", "后台任务 $op")
+                    put("cmd", args.stringOrNull("cmd").orEmpty())
+                    put("reversible", false)
+                    put("rollback_limitation", "已启动的命令无法回滚其副作用；kill 只能终止进程")
                 }
                 "undo" -> if (op == "apply") {
                     buildJsonObject {
@@ -363,20 +390,14 @@ object UndoStore {
         val dir = File(root(ctx), meta.id)
         return when (meta.kind) {
             "file_new" -> {
-                val f = File(meta.extra.stringOrNull("path").orEmpty())
-                if (f.exists() && !f.delete()) "删除 ${f.absolutePath} 失败" else null
+                // 必须走特权通道：撤销删除若用应用身份，就会出现「写得进去、删不掉」
+                val path = meta.extra.stringOrNull("path").orEmpty()
+                PrivilegedFs.delete(ctx, path)
             }
             "file_backup" -> {
                 val backup = File(dir, "backup.bin")
                 if (!backup.exists()) return "备份文件已丢失：${backup.absolutePath}"
-                val target = File(meta.extra.stringOrNull("path").orEmpty())
-                try {
-                    target.parentFile?.mkdirs()
-                    backup.copyTo(target, overwrite = true)
-                    null
-                } catch (t: Throwable) {
-                    "写回 ${target.absolutePath} 失败：${t.message ?: t.javaClass.simpleName}"
-                }
+                PrivilegedFs.restore(ctx, backup.absolutePath, meta.extra.stringOrNull("path").orEmpty())
             }
             "setting" -> {
                 val ns = meta.extra.stringOrNull("ns").orEmpty()
@@ -455,12 +476,22 @@ object UndoStore {
         ?.filter { now() - it.createdAt <= TTL_MS }
         ?: emptyList()
 
-    /** 清理过期快照，并按数量上限淘汰最旧的。 */
-    private fun cleanup(ctx: ToolContext) {
+    /**
+     * 清理过期快照、按数量上限淘汰最旧的，并清掉「目标已不存在」的空壳
+     * （写失败或早已被 undo 过的条目）——它们会让 undo list 看起来很可信、实际什么也还原不了。
+     */
+    private suspend fun cleanup(ctx: ToolContext) {
         val dirs = root(ctx).listFiles()?.filter { it.isDirectory } ?: return
         val metas = dirs.mapNotNull { d -> readMeta(ctx, d.name)?.let { d to it } }
         metas.filter { now() - it.second.createdAt > TTL_MS }.forEach { it.first.deleteRecursively() }
         val alive = metas.filter { now() - it.second.createdAt <= TTL_MS }
+        alive.forEach { (dir, meta) ->
+            val path = meta.extra.stringOrNull("path").orEmpty()
+            if (path.isBlank()) return@forEach
+            if (meta.kind == "file_new" || meta.kind == "file_backup" || meta.kind == "file_too_big") {
+                if (!PrivilegedFs.exists(ctx, path)) dir.deleteRecursively()
+            }
+        }
         if (alive.size > MAX_ENTRIES) {
             alive.sortedBy { it.second.createdAt }
                 .take(alive.size - MAX_ENTRIES)

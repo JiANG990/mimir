@@ -79,13 +79,24 @@ object UiTool : MimirTool {
     }
 
     /** 状态栏/通知栏里的原文（日期、运营商、通知内容）默认打码，隐私不再是默认泄漏。 */
-    private fun redactSystemUi(raw: String): String =
-        Regex("""(<node[^>]*package="com\.android\.systemui"[^>]*?text=")([^"]*)(")""")
-            .replace(raw) { m -> m.groupValues[1] + "[redacted]" + m.groupValues[3] }
+    private fun redactSystemUi(raw: String): Pair<String, Int> {
+        var count = 0
+        // 属性顺序不固定：先按标签切分，再判断该标签是否属于 systemui，最后改写它的 text
+        val out = NODE_TAG.replace(raw) { tag ->
+            val text = tag.value
+            if (!text.contains("com.android.systemui")) return@replace text
+            TEXT_ATTR.replace(text) { t ->
+                count++
+                t.groupValues[1] + "[redacted]" + t.groupValues[3]
+            }
+        }
+        return out to count
+    }
 
     /** 去掉标签之间的换行/缩进，把连续空白压成一个空格，再按 64 KiB 截断。 */
     private fun compress(path: String, rawInput: String): String {
-        val raw = if (redact) redactSystemUi(rawInput) else rawInput
+        val redactedPair = if (redact) redactSystemUi(rawInput) else rawInput to 0
+        val raw = redactedPair.first
         val compact = raw
             .replace(Regex(">\\s+<"), "><")
             .replace(Regex("\\s+"), " ")
@@ -99,8 +110,12 @@ object UiTool : MimirTool {
             put("bytes", bytes.size)
             put("truncated", truncated)
             put("redacted_system_ui", redact)
+            put("redacted_nodes", redactedPair.second)
         }.toString()
     }
+
+    private val NODE_TAG = Regex("""<node\b[^>]*>""")
+    private val TEXT_ATTR = Regex("""(\btext=")([^"]*)(")""")
 
     @Volatile
     private var redact: Boolean = true

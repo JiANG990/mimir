@@ -40,6 +40,10 @@ class ToolRegistry(
     private val shellRunner: ShellRunner,
 ) {
 
+    init {
+        ScreenMetrics.init(appContext)
+    }
+
     /** 全部工具（含占位），UI 能力页与后续里程碑共用。 */
     val catalog: List<MimirTool> = listOf(
         // 自检 1：任何后端下都可用（不依赖特权）
