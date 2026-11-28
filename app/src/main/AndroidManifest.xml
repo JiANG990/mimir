@@ -5,9 +5,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- 前台服务（Android 14+ 要求声明 specialUse 类型并配套权限） -->
+    <!-- 前台服务（Android 14+ 必须声明 dataSync 类型并配套权限，否则后台会被冻结/崩溃） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- 电池优化豁免（必须由用户在系统弹窗里确认，不静默申请） -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 开机自启（best-effort）与前台服务持有 partial wakelock -->
@@ -37,12 +40,8 @@
         <service
             android:name=".service.GatewayService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <!-- specialUse 子类型说明：本服务在后台常驻一个仅局域网可达的 MCP HTTP 网关 -->
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="local_lan_mcp_gateway" />
-        </service>
+            android:foregroundServiceType="dataSync" />
+        <!-- dataSync：本服务在后台常驻一个仅局域网可达的 MCP HTTP 网关，持续收发数据 -->
 
         <!-- Shizuku 通信通道：未安装 Shizuku 时该 Provider 不生效，pingBinder 会抛异常按「未安装」处理 -->
         <provider

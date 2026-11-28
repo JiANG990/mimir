@@ -89,6 +89,12 @@ class GatewayService : Service() {
         return START_STICKY
     }
 
+    /** 用户从最近任务划掉时只记日志：保持网关运行，用户要停请用状态页开关。 */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        LogBus.info("最近任务被移除：网关保持后台运行（如需停止请在状态页关闭网关）")
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         shuttingDown = true
         httpServer?.stop()
@@ -284,7 +290,7 @@ class GatewayService : Service() {
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -303,6 +309,7 @@ class GatewayService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()

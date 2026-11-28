@@ -1,6 +1,9 @@
 package io.github.jiang990.heimdall.ui
 
 import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -78,6 +81,14 @@ fun StatusScreen() {
     var portText by remember(settings.port) { mutableStateOf(settings.port.toString()) }
     var portError by remember { mutableStateOf<String?>(null) }
 
+    // 电池优化豁免状态；从系统设置返回后点「刷新」重查
+    val powerManager = remember { context.getSystemService(PowerManager::class.java) }
+    var batteryExempt by remember {
+        mutableStateOf(
+            powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -119,6 +130,54 @@ fun StatusScreen() {
                 MetricRow("实际监听", httpBindInfo ?: "未运行")
                 MetricRow("已连接会话", sessionCount.toString())
                 MetricRow("本次调用", callCount.toString())
+            }
+        }
+
+        // ---- 保持后台运行（电池优化豁免） ----
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("保持后台运行", style = MaterialTheme.typography.titleMedium)
+                HorizontalDivider()
+                Text(
+                    text = if (batteryExempt) {
+                        "已豁免电池优化：切到后台后网关更不容易被冻结。"
+                    } else {
+                        "未豁免电池优化：切到后台一段时间后系统可能冻结进程，导致外部连接超时。建议加入豁免名单。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (batteryExempt) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val intent = Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${context.packageName}"),
+                            )
+                            try {
+                                context.startActivity(intent)
+                            } catch (t: Throwable) {
+                                Toast.makeText(
+                                    context,
+                                    "无法打开电池优化设置：${t.message ?: t.javaClass.simpleName}",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        },
+                    ) {
+                        Text(if (batteryExempt) "查看设置" else "去豁免")
+                    }
+                    TextButton(onClick = {
+                        batteryExempt = powerManager
+                            ?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+                    }) {
+                        Text("刷新状态")
+                    }
+                }
             }
         }
 
