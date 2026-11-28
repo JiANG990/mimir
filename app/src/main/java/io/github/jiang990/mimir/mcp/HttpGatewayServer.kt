@@ -92,6 +92,15 @@ class HttpGatewayServer(
             GatewayState.httpBindInfo.value = bindInfo
             LogBus.info("HTTP 服务已监听 $bindInfo")
 
+            // accept 线程必须紧跟 bind 启动：放到后面的跨核对/自检之后，
+            // 中间任何一步拖住或抛错，都会变成「端口绑着但没人 accept」——SYN 全丢，
+            // 客户端握手超时，状态页却仍显示正常。
+            acceptThread = Thread({ acceptLoop() }, "mimir-http-accept").apply {
+                isDaemon = true
+                start()
+            }
+            LogBus.info("accept 线程已启动（端口 $port）")
+
             // 与内核监听表交叉核对；读不到表（SELinux）只告警，不阻断监听
             when (awaitListenerReady(port)) {
                 ProbeState.NOT_FOUND -> failStart("【绑定失败】内核监听表找不到 $port（AF_INET 绑定 $actual）")
@@ -104,11 +113,7 @@ class HttpGatewayServer(
             }
 
             // 成功路径必须覆盖掉任何残留的【绑定失败】红字
-            GatewayState.httpSelfCheck.value = "AF_INET 实际监听 $actual"
-            acceptThread = Thread({ acceptLoop() }, "mimir-http-accept").apply {
-                isDaemon = true
-                start()
-            }
+            GatewayState.httpSelfCheck.value = "实际监听 $actual"
             startWatchdog()
             runSelfCheck(actual)
         } catch (t: Throwable) {
