@@ -30,6 +30,15 @@ object GatewayState {
     /** 最近一次接入的来源 IP（TCP peer，非代理头）。 */
     val lastPeer = MutableStateFlow<String?>(null)
 
+    /** 最近一次 accept 的单调时刻（elapsedRealtime，-1=从未）；配合 acceptThreadAlive 判断 accept 是否真在转。 */
+    val lastAcceptElapsedMs = MutableStateFlow(-1L)
+
+    /** accept 线程是否存活。端口在 listen 但线程死了，是最隐蔽的「假正常」。 */
+    val acceptThreadAlive = MutableStateFlow(false)
+
+    /** 监听启动时刻（elapsedRealtime，-1=未运行）。 */
+    val listenStartedElapsedMs = MutableStateFlow(-1L)
+
     /** HTTP 监听自检失败原因；null = 正常。监听成功但客户端连不上时在状态页显示红字。 */
     val httpSelfCheck = MutableStateFlow<String?>(null)
 
@@ -42,6 +51,9 @@ object GatewayState {
         sessionCount.value = 0
         connectionCount.value = 0
         lastPeer.value = null
+        lastAcceptElapsedMs.value = -1L
+        acceptThreadAlive.value = false
+        listenStartedElapsedMs.value = -1L
         httpSelfCheck.value = null
         httpBindInfo.value = null
     }

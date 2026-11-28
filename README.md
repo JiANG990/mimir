@@ -9,11 +9,12 @@ Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器
 ## M1 已实现
 
 - `GatewayService` 前台服务（`specialUse`、`START_STICKY`、partial wakelock），启动/停止、开机 best-effort 恢复
-- 手写 HTTP/1.1 传输（`android.system.Os` AF_INET socket，非 Ktor）：`GET /health` + `POST /mcp`，Streamable HTTP 语义，实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `ping`
+- 手写 HTTP/1.1 传输（`android.system.Os` AF_INET socket，非 Ktor）：`GET /health` + `POST /mcp`，Streamable HTTP 语义，实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `resources/list` / `resources/read` / `ping`
 - `Mcp-Session-Id` 会话（30 分钟过期、最多 32 个、重置令牌清空全部会话）
 - 安全三层：网段白名单（TCP peer address，不读 `X-Forwarded-For`，未命中 403 无 body）→ 限速 60 req/min/IP → Bearer 令牌（Keystore AES-GCM 加密存储、常量时间比较）；连续 5 次 401 冷却 10 分钟（期间 403）
 - 特权后端：Root（libsu，uid 0）自动探测；Shizuku 为 M5 占位；无特权降级受限档
-- 工具：`shell` 与 `logcat` 真正可用；其余 20 个为占位文件（见下）
+- 工具：`diagnose`（自检）、`shell`、`logcat` 真正可用；其余 20 个为占位文件（见下）
+- 资源：`mimir://self` —— Mimir 对自身状态的实时陈述（监听、accept 线程、计数、后端、白名单、最近错误）
 - Compose 三页：状态 / 令牌与连接信息 / 日志；日志脱敏（`key`/`password`/`token` → `***`，参数截断 200 字符）
 
 ## 目录结构
@@ -120,6 +121,7 @@ curl -s http://127.0.0.1:8848/mcp \
 |---|---|---|---|
 | `shell` | core | dangerous | ✅ 已实现 |
 | `logcat` | core | safe | ✅ 已实现 |
+| `diagnose` | core | safe | ✅ 已实现（不需要特权，后端失联时也能答）|
 | `pkg` `screen` `input` | core | — | 占位（M4） |
 | `file` `settings` `su_shell` `download` `ui` `env` `job` `clipboard` `app_info` | dev | — | 占位（M4） |
 | `forward` | dev | — | 占位（M6） |

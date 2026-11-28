@@ -6,6 +6,7 @@ import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.log.LogEntry
 import io.github.jiang990.mimir.log.LogLevel
 import io.github.jiang990.mimir.privilege.PrivBackend
+import io.github.jiang990.mimir.privilege.RestrictedBackend
 import io.github.jiang990.mimir.security.Redactor
 import io.github.jiang990.mimir.shell.ShellRunner
 import io.github.jiang990.mimir.state.GatewayState
@@ -37,6 +38,8 @@ class ToolRegistry(
 
     /** 全部工具（含占位），UI 能力页与后续里程碑共用。 */
     val catalog: List<MimirTool> = listOf(
+        // 自检 1：任何后端下都可用（不依赖特权）
+        DiagnoseTool,
         // 核心 5
         ShellTool,
         LogcatTool,
@@ -68,14 +71,20 @@ class ToolRegistry(
     /** 见类注释；M1 默认 false。 */
     private val exposeUnimplemented: Boolean = false
 
+    /**
+     * 后端缺失时退化成 [RestrictedBackend]（能力集为空）而不是「什么都没有」：
+     * 这样不依赖特权的 `diagnose` 依然可见——后端挂掉正是最需要它的时候。
+     */
+    private fun effectiveBackend(): PrivBackend = backendProvider() ?: RestrictedBackend()
+
     fun visibleTools(): List<MimirTool> {
-        val backend = backendProvider() ?: return emptyList()
+        val backend = effectiveBackend()
         val packages = enabledPackagesProvider()
         return catalog.filter { tool -> isVisible(tool, backend, packages) }
     }
 
     fun isVisible(tool: MimirTool): Boolean {
-        val backend = backendProvider() ?: return false
+        val backend = effectiveBackend()
         return isVisible(tool, backend, enabledPackagesProvider())
     }
 
@@ -104,8 +113,8 @@ class ToolRegistry(
      * 执行工具并写审计日志（参数脱敏 + 截断 200 字符）。异常与超时都归一成 [ToolResult]。
      */
     suspend fun call(tool: MimirTool, args: JsonObject, sourceIp: String?): ToolResult {
-        val backend = backendProvider()
-        if (backend == null) {
+        val backend = effectiveBackend()
+        if (backend.level == PrivBackend.Level.RESTRICTED && tool.requiredCaps.isNotEmpty()) {
             val text = "当前没有可用的特权后端"
             LogBus.add(
                 LogEntry(level = LogLevel.WARN, sourceIp = sourceIp, tool = tool.name, summary = text, isError = true)

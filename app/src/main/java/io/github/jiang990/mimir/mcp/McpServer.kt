@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.mcp
 
+import io.github.jiang990.mimir.diag.SelfReport
 import io.github.jiang990.mimir.state.GatewayState
 import io.github.jiang990.mimir.tools.ToolRegistry
 import kotlinx.coroutines.flow.update
@@ -100,6 +101,8 @@ class McpServer(
             "ping" -> buildJsonObject { }
             "tools/list" -> registry.listTools()
             "tools/call" -> callTool(params, sourceIp)
+            "resources/list" -> listResources()
+            "resources/read" -> readResource(params)
             else -> throw McpRpcException(RpcErrorCode.METHOD_NOT_FOUND, "未实现的方法：$method")
         }
 
@@ -130,15 +133,61 @@ class McpServer(
         }
     }
 
+    /** 只暴露一个资源：`mimir://self` —— Mimir 对自身的完整陈述。 */
+    private fun listResources(): JsonElement = buildJsonObject {
+        put("resources", buildJsonArray {
+            add(buildJsonObject {
+                put("uri", SELF_URI)
+                put("name", "self")
+                put("title", "Mimir 自身状态")
+                put(
+                    "description",
+                    "监听、accept 线程、计数、后端、白名单与最近错误的实时快照，含 ok/degraded 结论",
+                )
+                put("mimeType", "application/json")
+            })
+        })
+    }
+
+    private suspend fun readResource(params: JsonObject): JsonElement {
+        val uri = params.stringOrNull("uri")
+            ?: throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "resources/read 缺少 uri")
+        if (uri != SELF_URI) {
+            throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
+        }
+        val text = SelfReport.text()
+        return buildJsonObject {
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("uri", SELF_URI)
+                    put("mimeType", "application/json")
+                    put("text", text)
+                })
+            })
+        }
+    }
+
+    private companion object {
+        const val SELF_URI = "mimir://self"
+    }
+
     private fun initializeResult(): JsonObject = buildJsonObject {
         put("protocolVersion", JsonRpc.PROTOCOL_VERSION)
         putJsonObject("capabilities") {
             putJsonObject("tools") { put("listChanged", false) }
+            putJsonObject("resources") {
+                put("subscribe", false)
+                put("listChanged", false)
+            }
         }
         putJsonObject("serverInfo") {
             put("name", "mimir")
             put("version", serverVersion)
         }
-        put("instructions", "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。")
+        put(
+            "instructions",
+            "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。" +
+                "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。",
+        )
     }
 }

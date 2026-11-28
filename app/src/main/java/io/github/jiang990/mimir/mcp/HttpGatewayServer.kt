@@ -99,6 +99,8 @@ class HttpGatewayServer(
                 isDaemon = true
                 start()
             }
+            GatewayState.acceptThreadAlive.value = true
+            GatewayState.listenStartedElapsedMs.value = SystemClock.elapsedRealtime()
             LogBus.info("accept 线程已启动（端口 $port）")
 
             // 与内核监听表交叉核对；读不到表（SELinux）只告警，不阻断监听
@@ -168,6 +170,8 @@ class HttpGatewayServer(
         val socket = serverSocket
         serverSocket = null
         running = false
+        GatewayState.acceptThreadAlive.value = false
+        GatewayState.listenStartedElapsedMs.value = -1L
         acceptThread?.interrupt()
         acceptThread = null
         selfCheckThread?.interrupt()
@@ -305,6 +309,7 @@ class HttpGatewayServer(
             val ip = normalizePeerAddress(peerIp ?: "0.0.0.0")
             GatewayState.connectionCount.value += 1
             GatewayState.lastPeer.value = ip
+            GatewayState.lastAcceptElapsedMs.value = SystemClock.elapsedRealtime()
 
             val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()

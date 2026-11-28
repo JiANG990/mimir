@@ -1,0 +1,123 @@
+package io.github.jiang990.mimir.diag
+
+import android.os.Build
+import android.os.SystemClock
+import io.github.jiang990.mimir.BuildConfig
+import io.github.jiang990.mimir.MimirApp
+import io.github.jiang990.mimir.log.LogBus
+import io.github.jiang990.mimir.log.LogLevel
+import io.github.jiang990.mimir.state.GatewayState
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * 自检报告：Mimir 对自身运行时状态的完整陈述，供 `diagnose` 工具和 `mimir://self` 资源共用。
+ *
+ * 原则：**自己看自己**，不依赖外部探针。端口在 listen 但没有线程在 accept、白名单为空却
+ * 开了局域网、后端失联——这些都能从进程内状态直接判出来，不需要客户端连一次再报错。
+ */
+object SelfReport {
+
+    /** 从未 accept 且已过这么多秒，视为「accept 没在转」。 */
+    private const val NEVER_ACCEPT_ALARM_MS = 60_000L
+
+    /** 距上次 accept 超过这么多秒，视为 accept 可能卡住（且期间有连接失败时才有意义）。 */
+    private const val STALE_ACCEPT_MS = 5 * 60_000L
+
+    suspend fun build(): JsonObject {
+        val app = runCatching { MimirApp.instance }.getOrNull()
+        val settings = runCatching { app?.settings?.snapshot() }.getOrNull()
+        val tokenConfigured = runCatching { app?.tokenStore?.current() != null }.getOrDefault(false)
+        val nowMs = SystemClock.elapsedRealtime()
+
+        val running = GatewayState.running.value
+        val listenStartedMs = GatewayState.listenStartedElapsedMs.value
+        val lastAcceptMs = GatewayState.lastAcceptElapsedMs.value
+        val acceptAlive = GatewayState.acceptThreadAlive.value
+        val uptimeSec = if (running && listenStartedMs > 0) (nowMs - listenStartedMs) / 1000 else null
+        val lastAcceptAgoSec = if (lastAcceptMs > 0) (nowMs - lastAcceptMs) / 1000 else null
+
+        val problems = mutableListOf<String>()
+        if (!running) problems += "网关未运行"
+        if (running && !acceptAlive) problems += "端口在监听但 accept 线程不在，连接会挂到超时"
+        if (running && lastAcceptMs <= 0 && (uptimeSec ?: 0) >= NEVER_ACCEPT_ALARM_MS / 1000) {
+            problems += "已监听 ${uptimeSec}s 但一次 accept 都没发生"
+        }
+        if (running && lastAcceptMs > 0 &&
+            lastAcceptAgoSec != null && lastAcceptAgoSec * 1000 > STALE_ACCEPT_MS
+        ) {
+            problems += "距上次 accept 已 ${lastAcceptAgoSec}s"
+        }
+        if (settings != null && settings.bindLan && settings.subnets.isEmpty() && !settings.allowLoopback) {
+            problems += "局域网模式但白名单为空，所有外部连接都会 403"
+        }
+        if (!tokenConfigured) problems += "令牌未初始化，tools/call 一律 401"
+        if (GatewayState.backendLabel.value == "未探测" || GatewayState.backendLabel.value == "受限") {
+            problems += "特权后端不可用：${GatewayState.backendLabel.value}"
+        }
+        GatewayState.httpSelfCheck.value?.let { problems += "监听自检：$it" }
+
+        val recentIssues = LogBus.entries.value
+            .filter { it.isError || it.level == LogLevel.WARN }
+            .take(5)
+
+        return buildJsonObject {
+            put("verdict", if (problems.isEmpty()) "ok" else "degraded")
+            put("problems", buildJsonArray { problems.forEach { add(JsonPrimitive(it)) } })
+            putJsonObject("gateway") {
+                put("running", running)
+                put("listenAddress", GatewayState.listenAddress.value ?: "")
+                put("acceptThreadAlive", acceptAlive)
+                put("uptimeSeconds", uptimeSec ?: -1)
+                put("lastAcceptAgoSeconds", lastAcceptAgoSec ?: -1)
+                put("connectionCount", GatewayState.connectionCount.value)
+                put("lastAcceptPeer", if (GatewayState.lastAcceptElapsedMs.value > 0) GatewayState.lastPeer.value ?: "" else "")
+                put("lastPeer", GatewayState.lastPeer.value ?: "")
+                put("httpSelfCheck", GatewayState.httpSelfCheck.value ?: "")
+                put("httpBindInfo", GatewayState.httpBindInfo.value ?: "")
+            }
+            putJsonObject("backend") {
+                put("label", GatewayState.backendLabel.value)
+                put("detail", GatewayState.backendDetail.value)
+            }
+            putJsonObject("counters") {
+                put("sessions", GatewayState.sessionCount.value)
+                put("toolCalls", GatewayState.callCount.value)
+            }
+            putJsonObject("security") {
+                put("tokenConfigured", tokenConfigured)
+                put("bindLan", settings?.bindLan ?: false)
+                put("port", settings?.port ?: -1)
+                put("subnets", buildJsonArray { settings?.subnets?.forEach { add(JsonPrimitive(it)) } })
+                put("allowLoopback", settings?.allowLoopback ?: false)
+            }
+            putJsonObject("app") {
+                put("version", BuildConfig.VERSION_NAME)
+                put("packageName", BuildConfig.APPLICATION_ID)
+                put("android", Build.VERSION.RELEASE)
+                put("sdk", Build.VERSION.SDK_INT)
+                put("processPid", android.os.Process.myPid())
+            }
+            put("recentIssues", buildJsonArray {
+                recentIssues.forEach { entry ->
+                    add(
+                        buildJsonObject {
+                            put("time", entry.time)
+                            put("level", entry.level.name)
+                            put("summary", entry.summary)
+                        },
+                    )
+                }
+            })
+        }
+    }
+
+    /** 可读文本版，`mimir://self` 与工具返回都用它。 */
+    suspend fun text(): String = jsonText(build())
+
+    /** 简单 JSON 缩进，避免为一行日志引入额外序列化配置。 */
+    fun jsonText(obj: JsonObject): String = obj.toString()
+}
