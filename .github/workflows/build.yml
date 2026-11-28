@@ -39,6 +39,11 @@ jobs:
       - name: Check android.system API (public only)
         run: python3 tools/check_android_api.py
 
+      - name: Lint (unused code / resources)
+        run: |
+          gradle lintDebug --no-daemon || echo "lint 任务异常，仅跳过检查，不阻断构建"
+          python3 tools/check_lint_unused.py
+
       - name: Assemble debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 

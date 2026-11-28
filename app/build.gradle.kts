@@ -17,6 +17,15 @@ android {
         versionName = "0.1.5"
     }
 
+    lint {
+        // 未使用代码/资源由 CI 的 tools/check_lint_unused.py 判定（解析 lint-results-debug.xml），
+        // 这里只要求 lint 一定产出报告，不让它在 assemble 阶段直接中断构建。
+        abortOnError = false
+        checkReleaseBuilds = false
+        xmlReport = true
+        htmlReport = false
+    }
+
     signingConfigs {
         // 固定 debug 密钥（随仓库提交）：GitHub Actions runner 每次都是新机器，
         // 默认的 ~/.android/debug.keystore 每次重建，签名会变导致无法覆盖安装。
