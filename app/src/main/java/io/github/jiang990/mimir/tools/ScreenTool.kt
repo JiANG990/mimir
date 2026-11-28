@@ -44,10 +44,10 @@ object ScreenTool : MimirTool {
             }
             putJsonObject("scale") {
                 put("type", "number")
-                put("description", "缩放比例，0.1–1.0，默认 0.5；1.0 表示原尺寸")
+                put("description", "缩放比例，0.1–1.0，默认 1.0（原尺寸）；需要省流量时显式传小值")
                 put("minimum", 0.1)
                 put("maximum", 1.0)
-                put("default", 0.5)
+                put("default", 1.0)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")
@@ -65,15 +65,22 @@ object ScreenTool : MimirTool {
             ?: return ToolResult.error("缺少参数 op")
         if (op != "capture") return ToolResult.error("未知 op：$op（目前仅支持 capture）")
 
-        val scale = ((args["scale"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.5)
-            .coerceIn(0.1, 1.0)
+        // 默认 1.0：不传 scale 就是原图。以前默认 0.5 却把字段叫 scaled，
+        // 调用方会把「默认行为」误读成「自己要求缩放过」。
+        val rawScale = (args["scale"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
+        val scale = (rawScale ?: 1.0).coerceIn(0.1, 1.0)
         val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
             .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
 
-        return capture(ctx, scale, timeoutMs)
+        return capture(ctx, scale, timeoutMs, requested = rawScale != null)
     }
 
-    private suspend fun capture(ctx: ToolContext, scale: Double, timeoutMs: Int): ToolResult {
+    private suspend fun capture(
+        ctx: ToolContext,
+        scale: Double,
+        timeoutMs: Int,
+        requested: Boolean = true,
+    ): ToolResult {
         val cacheDir = ctx.appContext.cacheDir
         // 尽力放开 cacheDir 权限：screencap 可能以 shell（uid 2000）身份运行。
         cacheDir.setReadable(true, false)
@@ -147,6 +154,10 @@ object ScreenTool : MimirTool {
             put("bytes", finalFile.length())
             put("scale", scale)
             put("scaled", scaled)
+            // 区分「调用方要求缩放」和「服务端默认缩放」：不传 scale 时默认原图，
+            // scale_requested 说明这个比例是调用方给的还是默认值。
+            put("scale_requested", requested)
+            put("scale_origin", if (requested) "argument" else "default")
             put("command", command)
         }.toString()
         return ToolResult.ok(text)
