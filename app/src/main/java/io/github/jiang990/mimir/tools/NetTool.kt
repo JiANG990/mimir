@@ -106,15 +106,7 @@ object NetTool : MimirTool {
             .distinct()
         val placeholderLinks = links.map { it.name }.filter { it in KERNEL_PLACEHOLDER_IFACES }
 
-        // 系统级真值：VpnService 建的 VPN 走策略路由，路由表里通常看不到它的默认路由，
-        // 只有 NetworkCapabilities 的 TRANSPORT_VPN 才是权威判断。
-        val vpnTransport = try {
-            val cm = ctx.appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val network = cm?.activeNetwork
-            cm?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-        } catch (t: Throwable) {
-            null
-        }
+        val vpnTransport = vpnTransport(ctx)
 
         val degraded = notes.isNotEmpty()
         val text = buildJsonObject {
@@ -124,6 +116,7 @@ object NetTool : MimirTool {
             if (degraded) put("degraded_reason", notes.joinToString("；"))
             put("has_vpn_link", vpnLinks.isNotEmpty())
             put("has_vpn_transport", vpnTransport?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("vpn_active", vpnTransport == true || vpnLinks.isNotEmpty())
             if (vpnLinks.isEmpty() && vpnTransport == false) {
                 put("vpn_note", "没有 VPN 网卡，系统也未报告 VPN transport：当前没有 VPN 在承载流量")
             }
@@ -202,6 +195,9 @@ object NetTool : MimirTool {
             put("total", all.size)
             put("returned", kept.size)
             put("truncated", kept.size < all.size)
+            val transport = vpnTransport(ctx)
+            put("has_vpn_transport", transport?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("vpn_active", transport == true || vpnDefaults.isNotEmpty())
             put("has_vpn_default", vpnDefaults.isNotEmpty())
             put("vpn_default_routes", buildJsonArray { vpnDefaults.forEach { add(JsonPrimitive(it)) } })
             put("physical_default_routes", buildJsonArray { physicalDefaults.forEach { add(JsonPrimitive(it)) } })
@@ -284,6 +280,17 @@ object NetTool : MimirTool {
             put("dns_props", buildJsonArray { dnsProps.forEach { add(JsonPrimitive(it)) } })
         }.toString()
         return ToolResult.ok(text)
+    }
+
+    /**
+     * 系统级真相：VpnService 建的 VPN 走策略路由，`ip route` 里常常看不到它的默认路由，
+     * 只有 NetworkCapabilities 的 TRANSPORT_VPN 才可靠（null 表示读取失败，不作判断）。
+     */
+    private fun vpnTransport(ctx: ToolContext): Boolean? = try {
+        val cm = ctx.appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        cm?.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    } catch (t: Throwable) {
+        null
     }
 
     /** 从 dumpsys connectivity 文本里抠出 DNS 地址（IPv4 / IPv6）。 */

@@ -205,7 +205,12 @@ class ToolRegistry(
 
         val toolCtx = ToolContext(appContext, backend, shellRunner)
         // 事务性：执行前落快照。拿不到快照也要让调用方知道「这一步没有退路」。
-        val snapshot = UndoStore.snapshot(toolCtx, tool, args)
+        // 只读工具没有副作用，既不需要快照，也不该在响应里塞 reversible 字段
+        val snapshot = if (tool.readOnly) {
+            UndoStore.Snapshot(null, true, "只读操作，无副作用")
+        } else {
+            UndoStore.snapshot(toolCtx, tool, args)
+        }
 
         val startedAt = SystemClock.elapsedRealtime()
         val raw = try {
@@ -241,7 +246,9 @@ class ToolRegistry(
      * 快照信息仍然写在响应头式的固定字段里。
      */
     private fun decorate(result: ToolResult, snapshot: UndoStore.Snapshot): ToolResult {
-        if (snapshot.undoId == null && snapshot.reversible) return result
+        // 没有 undo_id 就是「没什么可撤销」，而不是「不可回滚」——
+        // 给只读工具标 reversible:false 会让人以为查询改了设备状态。
+        if (snapshot.undoId == null) return result
         return try {
             val obj = kotlinx.serialization.json.Json.parseToJsonElement(result.text).jsonObject
             val merged = buildJsonObject {
