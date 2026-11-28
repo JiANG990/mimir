@@ -3,6 +3,7 @@ package io.github.jiang990.heimdall.tools
 import io.github.jiang990.heimdall.privilege.Cap
 import io.github.jiang990.heimdall.shell.ShellRunner
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import io.github.jiang990.heimdall.mcp.intOrNull
@@ -38,7 +39,7 @@ object ShellTool : HeimdallTool {
                 put("default", ShellRunner.DEFAULT_TIMEOUT_MS)
             }
         }
-        put("required", buildJsonArray { add("cmd") })
+        put("required", buildJsonArray { add(JsonPrimitive("cmd")) })
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {

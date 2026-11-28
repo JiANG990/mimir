@@ -34,7 +34,7 @@ object Redactor {
     private fun redact(obj: JsonObject): JsonObject = buildJsonObject {
         for ((key, value) in obj) {
             if (isSensitive(key)) {
-                put(key, "***")
+                put(key, JsonPrimitive("***"))
             } else {
                 put(key, redactValue(value))
             }

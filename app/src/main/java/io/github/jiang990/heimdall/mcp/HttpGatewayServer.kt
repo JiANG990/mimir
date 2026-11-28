@@ -14,6 +14,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
+import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.receiveText
@@ -44,7 +45,7 @@ class HttpGatewayServer(
     private val rateLimiter: RateLimiter = RateLimiter(),
 ) {
 
-    private var engine: ApplicationEngine? = null
+    private var engine: EmbeddedServer<*, *>? = null
 
     fun start() {
         val server = embeddedServer(CIO, host = host, port = port) {
