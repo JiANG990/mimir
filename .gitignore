@@ -22,4 +22,3 @@ gradle/wrapper/gradle-wrapper.jar
 
 # 日志 / 临时文件
 *.log
-.dsh-switchman/
