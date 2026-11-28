@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -31,6 +32,11 @@ object ShellTool : MimirTool {
                 put("type", "string")
                 put("description", "要执行的 shell 命令")
             }
+            putJsonObject("readonly") {
+                put("type", "boolean")
+                put("description", "只读模式：由服务端白名单校验，只放行查询类命令（不允许 ; | > $ 等串联/重定向）")
+                put("default", false)
+            }
             putJsonObject("timeout_ms") {
                 put("type", "integer")
                 put("description", "超时毫秒，默认 15000，上限 30000")
@@ -45,6 +51,11 @@ object ShellTool : MimirTool {
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         val cmd = args.stringOrNull("cmd")
         if (cmd.isNullOrBlank()) return ToolResult.error("缺少参数 cmd")
+        // 只读校验放在服务端：调用方说自己是只读不算数，命令必须真的过白名单
+        val readOnlyRequested = args.booleanOrNull("readonly") ?: false
+        if (readOnlyRequested) {
+            ReadOnlyShell.rejectReason(cmd)?.let { return ToolResult.error(it) }
+        }
         val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
             .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
 
@@ -55,6 +66,7 @@ object ShellTool : MimirTool {
             put("exit_code", result.exitCode)
             put("elapsed_ms", result.elapsedMs)
             put("timed_out", result.timedOut)
+            put("readonly", readOnlyRequested)
         }.toString()
         return ToolResult(text, isError = result.timedOut || result.exitCode != 0)
     }

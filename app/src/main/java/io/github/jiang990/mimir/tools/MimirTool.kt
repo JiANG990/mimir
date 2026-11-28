@@ -53,6 +53,17 @@ interface MimirTool {
     /** 是否已实现。占位工具必须为 false，避免客户端调用必然失败。 */
     val implemented: Boolean get() = true
 
+    /**
+     * 只读工具：只看不改，全局只读模式下仍然可用。
+     *
+     * 默认按风险等级推导——safe 视为只读，sensitive/dangerous 一律视为可能写入。
+     * 宁可把没写能力的工具标成可写，也不能把能写的工具标成只读。
+     */
+    val readOnly: Boolean get() = risk == RiskLevel.SAFE
+
+    /** 破坏性工具（会删数据/改系统），对应 MCP 的 destructiveHint。 */
+    val destructive: Boolean get() = risk == RiskLevel.DANGEROUS
+
     /** 占位工具的统一 schema；实现时覆盖。 */
     fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")

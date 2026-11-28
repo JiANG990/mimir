@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
@@ -41,6 +42,11 @@ object SuShellTool : MimirTool {
                 put("maximum", ShellRunner.MAX_TIMEOUT_MS)
                 put("default", ShellRunner.DEFAULT_TIMEOUT_MS)
             }
+            putJsonObject("readonly") {
+                put("type", "boolean")
+                put("description", "只读模式：由服务端白名单校验，只放行查询类命令")
+                put("default", false)
+            }
             putJsonObject("cwd") {
                 put("type", "string")
                 put("description", "执行前的工作目录（绝对路径，可选）")
@@ -59,6 +65,10 @@ object SuShellTool : MimirTool {
         if (cwd.isNotEmpty() && !cwd.startsWith("/")) {
             return ToolResult.error("cwd 必须是绝对路径")
         }
+        val readOnlyRequested = args.booleanOrNull("readonly") ?: false
+        if (readOnlyRequested) {
+            ReadOnlyShell.rejectReason(cmd)?.let { return ToolResult.error(it) }
+        }
         val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
             .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
 
@@ -72,6 +82,7 @@ object SuShellTool : MimirTool {
             put("elapsed_ms", result.elapsedMs)
             put("timed_out", result.timedOut)
             put("cwd", cwd.ifEmpty { "/" })
+            put("readonly", readOnlyRequested)
         }.toString()
         return ToolResult(text, isError = result.timedOut || result.exitCode != 0)
     }

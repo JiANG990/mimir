@@ -4,7 +4,7 @@ Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器
 
 > **本项目由 AI 编写与维护。** 代码、设计文档、提交记录与发布产物均由 AI 代理生成，人类只负责提需求、评审和真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
-> 本仓库当前是 **M1 骨架**：前台服务 + 手写 HTTP/1.1 MCP 服务 + 传输/安全三层中间件 + Root 后端 + 2 个真实工具。完整设计见 [docs/design.md](docs/design.md)。
+> 本仓库当前是 **M2**：前台服务 + 手写 HTTP/1.1 MCP 服务 + 传输/安全三层中间件 + Root 后端 + **22 个可用工具**。完整设计见 [docs/design.md](docs/design.md)。
 
 ## M1 已实现
 
@@ -13,7 +13,7 @@ Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器
 - `Mcp-Session-Id` 会话（30 分钟过期、最多 32 个、重置令牌清空全部会话）
 - 安全三层：网段白名单（TCP peer address，不读 `X-Forwarded-For`，未命中 403 无 body）→ 限速 60 req/min/IP → Bearer 令牌（Keystore AES-GCM 加密存储、常量时间比较）；连续 5 次 401 冷却 10 分钟（期间 403）
 - 特权后端：Root（libsu，uid 0）自动探测；Shizuku 为 M5 占位；无特权降级受限档
-- 工具：`diagnose`（自检）、`shell`、`logcat` 真正可用；其余 20 个为占位文件（见下）
+- 工具：`diagnose` 自检 + 21 个能力工具全部可用（见下方工具表）
 - 资源：`mimir://self` —— Mimir 对自身状态的实时陈述（监听、accept 线程、计数、后端、白名单、最近错误）
 - Compose 三页：状态 / 令牌与连接信息 / 日志；日志脱敏（`key`/`password`/`token` → `***`，参数截断 200 字符）
 
@@ -115,24 +115,37 @@ curl -s http://127.0.0.1:8848/mcp \
 
 通知 `notifications/initialized` 返回 HTTP 202 空 body；无效/过期会话返回 404（客户端应重新 `initialize`）。
 
-## 工具状态（M1）
+## 工具状态（M2）
 
-| 工具 | 能力包 | 风险 | 状态 |
+| 工具 | 能力包 | 风险 | 说明 |
 |---|---|---|---|
-| `shell` | core | dangerous | ✅ 已实现 |
-| `logcat` | core | safe | ✅ 已实现 |
-| `diagnose` | core | safe | ✅ 已实现（不需要特权，后端失联时也能答）|
-| `pkg` `screen` `input` | core | — | 占位（M4） |
-| `file` `settings` `su_shell` `download` `ui` `env` `job` `clipboard` `app_info` | dev | — | 占位（M4） |
-| `forward` | dev | — | 占位（M6） |
-| `crash` `perf` `activity` `monkey` | debug | — | 占位（M5） |
-| `net` `wait` | apps | — | 占位（M5） |
-| `mcp_apps` | apps | — | 占位（M6） |
+| `diagnose` | core | safe | 自检，不需要特权，后端失联时也能答 |
+| `shell` | core | dangerous | 以特权后端身份执行命令（Root=uid 0 / Shizuku=uid 2000）|
+| `logcat` | core | safe | 读日志，支持按行数/过滤/pid |
+| `pkg` | core | sensitive | list/install（支持 url）/uninstall/stop/disable/enable/clear |
+| `screen` | core | sensitive | 截图，返回路径与尺寸，不回 base64 |
+| `input` | core | sensitive | tap/swipe/text/key；非 ASCII 文本请改走 `clipboard` |
+| `file` | dev | dangerous | read/write/list/stat/delete，单次读取上限 64 KiB |
+| `settings` | dev | sensitive | system/secure/global 的 get/put |
+| `su_shell` | dev | dangerous | 仅 Root 后端，可指定 cwd |
+| `download` | dev | sensitive | 从 URL 下载，支持 sha256 校验 |
+| `ui` | dev | sensitive | `uiautomator dump` 出节点树 |
+| `env` | dev | safe | SDK/ABI/屏幕密度/locale/机型等环境事实 |
+| `job` | dev | sensitive | 异步长命令，返回 job_id 轮询 |
+| `clipboard` | dev | sensitive | 读写剪贴板；中文输入只能靠它 |
+| `app_info` | dev | safe | 版本/签名/ABI/权限 |
+| `forward` | dev | sensitive | 仅 `list`（本机监听表）；`add/remove` 需电脑侧 adb，如实返回不支持 |
+| `crash` | debug | sensitive | dropbox / anr / tombstone 崩溃摘要，服务端裁剪 |
+| `perf` | debug | sensitive | mem / gfx / cpu / threads 采样摘要 |
+| `activity` | debug | sensitive | 当前 Activity / 窗口 / 焦点 |
+| `monkey` | debug | dangerous | 限制单包、拒绝系统应用、事件数上限 1000 |
+| `net` | apps | safe | links / routes / dns / conns，用于裁定「网络是否真的通」 |
+| `wait` | apps | safe | 等端口/包/日志正则，命中即返回 |
+| `mcp_apps` | apps | safe | 已发现的 App MCP 端点（代理路由后续版本提供）|
 
-占位工具**默认不进入 `tools/list`**，避免客户端调用必然失败（`ToolRegistry.exposeUnimplemented = false`）。
-需要在 M1 验证「22 个工具按能力包过滤」时，把它改成 `true`：占位工具会按包出现，调用返回清晰的 `isError`。
+所有工具都做了服务端裁剪：`dumpsys`、`logcat`、崩溃栈只回关键行，不会把整段原文塞给模型。
 
-默认只启用 `core` 能力包；能力包开关的 UI 在 M4（`SettingsStore.setEnabledPackages` 已就绪）。
+默认只启用 `core` 能力包；能力包开关的 UI 在后续版本（`SettingsStore.setEnabledPackages` 已就绪）。
 
 ## 安全说明
 
@@ -145,6 +158,6 @@ curl -s http://127.0.0.1:8848/mcp \
 ## 已知限制 / 后续里程碑
 
 - 无法在手机端编译，构建只走 CI；
-- Shizuku 后端是 M5 占位，当前一律不注册工具；
+- Shizuku 后端已实现能力子集（shell/pkg/file/settings/screen/input/logcat 等），未开放的能力不会出现在 `tools/list`；
 - ADB 后端（M6）、受限档无障碍/录屏（M7）、SSE 与 artifact 句柄（M8）、BLE（M9）均未开始；
 - `ShellRunner` 超时依赖 libsu 的阻塞调用，超时后旧命令可能仍在设备上运行（M2 改进）。

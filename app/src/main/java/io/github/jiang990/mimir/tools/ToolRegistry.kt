@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
  * 工具目录与过滤（design.md §5「关键规则」+ §7 `ToolRegistry`）。
@@ -105,6 +106,14 @@ class ToolRegistry(
                     put("name", tool.name)
                     put("description", tool.description)
                     put("inputSchema", tool.inputSchema())
+                    // 读写分离要由服务端声明，不能靠调用方自律（MCP 2025-06-18 的 annotations）
+                    putJsonObject("annotations") {
+                        put("title", tool.name)
+                        put("readOnlyHint", tool.readOnly)
+                        put("destructiveHint", tool.destructive)
+                        put("idempotentHint", tool.readOnly)
+                        put("openWorldHint", false)
+                    }
                 })
             }
         })

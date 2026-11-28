@@ -72,10 +72,11 @@ object AppInfoTool : MimirTool {
                     put("last_update_time", info.lastUpdateTime)
                     put("min_sdk", app?.minSdkVersion ?: 0)
                     put("target_sdk", app?.targetSdkVersion ?: 0)
+                    // primaryCpuAbi / secondaryCpuAbi 不在公开 SDK 里（编译期不可见），
+                    // 用 nativeLibraryDir 的末段作为该 APK 实际使用的 ABI。
                     put("abis", buildJsonArray {
-                        val abis = listOfNotNull(app?.primaryCpuAbi, app?.secondaryCpuAbi)
-                            .filter { it.isNotBlank() }
-                        abis.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                        val abi = app?.nativeLibraryDir?.trimEnd('/')?.substringAfterLast('/').orEmpty()
+                        if (abi.isNotBlank()) add(kotlinx.serialization.json.JsonPrimitive(abi))
                     })
                     put("signatures_sha256", buildJsonArray {
                         signatureDigests(info).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
