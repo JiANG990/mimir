@@ -15,6 +15,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.jiang990.mimir.BuildConfig
+import io.github.jiang990.mimir.diag.Heartbeat
 import io.github.jiang990.mimir.MainActivity
 import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.R
@@ -77,6 +78,8 @@ class GatewayService : Service() {
     override fun onCreate() {
         super.onCreate()
         app = application as MimirApp
+        // 诊断心跳：与网关运行状态无关，进程活着就在写，用来区分「进程被挂起」和「网络被拦」
+        Heartbeat.start(filesDir)
         createNotificationChannel()
     }
 
