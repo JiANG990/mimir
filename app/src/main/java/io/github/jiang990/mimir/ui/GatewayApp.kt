@@ -27,7 +27,7 @@ import io.github.jiang990.mimir.R
 @Composable
 fun GatewayApp() {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("状态", "令牌", "日志")
+    val tabs = listOf("状态", "令牌")
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
@@ -58,8 +58,7 @@ fun GatewayApp() {
             }
             when (selectedTab) {
                 0 -> StatusScreen()
-                1 -> TokenScreen()
-                else -> LogsScreen()
+                else -> TokenScreen()
             }
         }
     }
