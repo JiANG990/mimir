@@ -69,7 +69,7 @@ object ShellRoTool : MimirTool {
             put("elapsed_ms", result.elapsedMs)
             put("timed_out", result.timedOut)
             put("truncated", rendered.truncated)
-            put("full_output_path", rendered.fullOutputPath ?: JsonNull)
+            put("full_output_path", rendered.fullOutputPath?.let { JsonPrimitive(it) } ?: JsonNull)
             rendered.note?.let { put("note", it) }
         }.toString()
         return ToolResult(text, isError = result.timedOut || result.exitCode != 0)
