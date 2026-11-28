@@ -47,6 +47,7 @@ class ToolRegistry(
         ShellTool,
         ShellRoTool,
         LogcatTool,
+        PkgListTool,
         PkgTool,
         ScreenTool,
         InputTool,

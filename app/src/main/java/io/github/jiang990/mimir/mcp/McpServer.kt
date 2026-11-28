@@ -196,7 +196,7 @@ class McpServer(
                     buildJsonArray {
                         listOf(
                             "diagnose", "logcat", "env", "app_info", "net", "wait", "screen", "ui",
-                            "mcp_apps", "file[op=read|list|stat]", "pkg[op=list]", "settings[op=get]",
+                            "mcp_apps", "file[op=read|list|stat]", "pkg_list", "settings[op=get]",
                             "shell_ro", "crash", "perf", "activity",
                         ).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
                     },
@@ -208,7 +208,7 @@ class McpServer(
                     "tools",
                     buildJsonArray {
                         listOf(
-                            "shell", "su_shell", "file[op=write|delete]", "pkg[op=install|uninstall|stop|disable|enable]",
+                            "shell", "su_shell", "file[op=write|delete]", "pkg_manage",
                             "settings[op=put]", "input", "monkey", "job[op=start|kill]", "clipboard[op=set]",
                             "forward[op=add|remove]",
                         ).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }

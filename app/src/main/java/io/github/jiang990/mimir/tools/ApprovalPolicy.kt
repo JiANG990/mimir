@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import kotlinx.serialization.json.JsonObject
 
@@ -29,14 +30,18 @@ object ApprovalPolicy {
                 "delete" -> "删除 ${args.stringOrNull("path").orEmpty()}"
                 else -> "文件操作 $op"
             }
-            "pkg" -> when (op) {
-                "list", null -> null
-                "install" -> "安装应用 ${args.stringOrNull("package").orEmpty()} ${args.stringOrNull("apk_path").orEmpty()}${args.stringOrNull("url").orEmpty()}"
-                "uninstall" -> "卸载 ${args.stringOrNull("package").orEmpty()}（可能连同数据一起删除）"
-                "stop" -> "强制停止 ${args.stringOrNull("package").orEmpty()}"
-                "disable" -> "禁用 ${args.stringOrNull("package").orEmpty()}"
-                "enable" -> "启用 ${args.stringOrNull("package").orEmpty()}"
-                else -> "包管理操作 $op"
+            "pkg_list" -> null
+            "pkg_manage" -> {
+                val target = args.stringOrNull("package").orEmpty()
+                val wipe = if (args.booleanOrNull("clear") == true) "并擦除应用数据（不可恢复）" else ""
+                when (op) {
+                    "install" -> "安装应用 ${args.stringOrNull("apk_path").orEmpty()}${args.stringOrNull("url").orEmpty()}"
+                    "uninstall" -> "卸载 $target（可能连同数据一起删除）$wipe"
+                    "stop" -> "强制停止 $target$wipe"
+                    "disable" -> "禁用 $target$wipe"
+                    "enable" -> "启用 $target"
+                    else -> "包管理操作 $op"
+                }
             }
             "settings" -> when (op) {
                 "get", null -> null

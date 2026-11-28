@@ -19,34 +19,44 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * `pkg`（core / sensitive）——应用包管理（design.md §6.4 + §0.1 扩展）。
+ * `pkg_manage`（core / dangerous）——应用包管理（design.md §6.4 + §0.1 扩展）。
  *
- * `list` 读第三方包与 APK 路径；`install` 支持本地 `apk_path` 与远程 `url`
- * （先下载到 `cacheDir` 再交给 `pm install`）；`uninstall`/`stop`/`disable`/
- * `enable` 走对应的 `pm`/`am` 命令。`clear=true` 时追加一次 `pm clear`。
+ * 只读的 `list` 已拆到独立工具 `pkg_list`；本工具只做会改变设备状态的五种操作：
+ * `install`（本地 `apk_path` 或远程 `url`，远程先下载到 `cacheDir`）、`uninstall`、
+ * `stop`、`disable`、`enable`。`clear=true` 时额外执行一次 `pm clear` 擦除应用数据，
+ * 因此整个工具标 `destructive=true`。
  *
  * 所有特权动作统一经 [ToolContext.shell]，不直接调用进程 API；危险操作
  * （uninstall/disable/clear）在返回 JSON 的 `commands` 字段回显实际命令，便于审计。
  */
 object PkgTool : MimirTool {
 
-    override val name: String = "pkg"
-    override val description: String = "应用包管理：列出已装应用、安装 APK（本地路径或 URL）、卸载、停止、禁用、启用"
+    override val name: String = "pkg_manage"
+    override val description: String =
+        "应用包管理（会改变设备状态）：安装 APK（本地路径或 URL）、卸载、停止、禁用、启用；clear=true 会擦除应用数据"
     override val pkg: ToolPackage = ToolPackage.CORE
-    override val risk: RiskLevel = RiskLevel.SENSITIVE
+    override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.PKG)
+
+    override val destructive: Boolean = true
 
     /** 包名白名单：避免参数拼进 shell 时被注入。 */
     private val PACKAGE_PATTERN = Regex("^[A-Za-z0-9_][A-Za-z0-9_.]*$")
+
+    /** 允许 `clear=true` 的 op；其它 op 带 clear 直接报错，不静默忽略。 */
+    private val CLEAR_ALLOWED_OPS = setOf("uninstall", "stop", "disable")
+
+    /** ColorOS 预装被卸载后残留的目录前缀。 */
+    private const val DEL_APP_PREFIX = "/my_stock/del-app/"
 
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
             putJsonObject("op") {
                 put("type", "string")
-                put("description", "操作类型")
+                put("description", "操作类型（list 已移到独立工具 pkg_list）")
                 put("enum", buildJsonArray {
-                    listOf("list", "install", "uninstall", "stop", "disable", "enable").forEach {
+                    listOf("install", "uninstall", "stop", "disable", "enable").forEach {
                         add(JsonPrimitive(it))
                     }
                 })
@@ -65,7 +75,7 @@ object PkgTool : MimirTool {
             }
             putJsonObject("clear") {
                 put("type", "boolean")
-                put("description", "为 true 时在 uninstall/stop/disable 之后追加 pm clear，重置应用数据")
+                put("description", "仅 uninstall/stop/disable 可用：为 true 时追加 pm clear，擦除应用数据（不可恢复）")
                 put("default", false)
             }
             putJsonObject("timeout_ms") {
@@ -87,14 +97,30 @@ object PkgTool : MimirTool {
         val pkgName = args.stringOrNull("package")?.trim().orEmpty()
         val clear = args.booleanOrNull("clear") ?: false
 
+        // clear 只对会重置数据的三个 op 有意义；其它 op 一律报错，不静默忽略。
+        if (clear && op !in CLEAR_ALLOWED_OPS) {
+            return ToolResult.error("op=$op 不支持 clear，只有 uninstall/stop/disable 可以清数据")
+        }
+
         return when (op) {
-            "list" -> list(ctx, timeoutMs)
             "install" -> install(ctx, args, timeoutMs)
             "uninstall" -> {
                 if (!isValidPackage(pkgName)) return ToolResult.error("缺少或非法参数 package")
                 val cmds = mutableListOf("pm uninstall ${quote(pkgName)}")
                 if (clear) cmds += "pm clear ${quote(pkgName)}"
-                runCommands(ctx, op, cmds, timeoutMs)
+                val remnant = apkPathOf(ctx, pkgName)?.startsWith(DEL_APP_PREFIX) == true
+                runCommands(
+                    ctx = ctx,
+                    op = op,
+                    commands = cmds,
+                    timeoutMs = timeoutMs,
+                    extraNote = if (remnant) {
+                        "这是 del-app 残留（APK 在 $DEL_APP_PREFIX 下），pm uninstall 只会让它回到该残留状态，不是真删除"
+                    } else {
+                        null
+                    },
+                    extraFields = if (remnant) mapOf("del_app_remnant" to true) else emptyMap(),
+                )
             }
             "stop" -> {
                 if (!isValidPackage(pkgName)) return ToolResult.error("缺少或非法参数 package")
@@ -112,34 +138,16 @@ object PkgTool : MimirTool {
                 if (!isValidPackage(pkgName)) return ToolResult.error("缺少或非法参数 package")
                 runCommands(ctx, op, listOf("pm enable ${quote(pkgName)}"), timeoutMs)
             }
-            else -> ToolResult.error("未知 op：$op（支持 list/install/uninstall/stop/disable/enable）")
+            "list" -> ToolResult.error("list 已拆成独立工具 pkg_list（只读，无需特权）")
+            else -> ToolResult.error("未知 op：$op（支持 install/uninstall/stop/disable/enable）")
         }
     }
 
-    /** `pm list packages -3 -f` 输出 `package:/data/app/.../base.apk=com.example`。 */
-    private suspend fun list(ctx: ToolContext, timeoutMs: Int): ToolResult {
-        val result = ctx.shell.run("pm list packages -3 -f", timeoutMs)
-        if (result.timedOut) return ToolResult.error("列包超时（${timeoutMs}ms）")
-        if (result.exitCode != 0) {
-            return ToolResult.error("列包失败：${result.stderr.ifBlank { "exit=${result.exitCode}" }}")
-        }
-        val entries = result.stdout.lineSequence().mapNotNull { line ->
-            val trimmed = line.trim()
-            if (!trimmed.startsWith("package:")) return@mapNotNull null
-            val body = trimmed.removePrefix("package:")
-            val eq = body.lastIndexOf('=')
-            if (eq <= 0) null else buildJsonObject {
-                put("package", body.substring(eq + 1))
-                put("apk_path", body.substring(0, eq))
-            }
-        }.toList()
-
-        val text = buildJsonObject {
-            put("op", "list")
-            put("count", entries.size)
-            put("packages", buildJsonArray { entries.forEach { add(it) } })
-        }.toString()
-        return ToolResult.ok(text)
+    /** 读目标包的 APK 路径；读不到（包不存在/权限不足）返回 null，不影响命令执行。 */
+    private fun apkPathOf(ctx: ToolContext, pkgName: String): String? = try {
+        ctx.appContext.packageManager.getPackageInfo(pkgName, 0)?.applicationInfo?.sourceDir
+    } catch (t: Throwable) {
+        null
     }
 
     private suspend fun install(ctx: ToolContext, args: JsonObject, timeoutMs: Int): ToolResult {
@@ -226,6 +234,8 @@ object PkgTool : MimirTool {
         op: String,
         commands: List<String>,
         timeoutMs: Int,
+        extraNote: String? = null,
+        extraFields: Map<String, Boolean> = emptyMap(),
     ): ToolResult {
         val executed = mutableListOf<String>()
         val outputs = mutableListOf<JsonObject>()
@@ -255,6 +265,8 @@ object PkgTool : MimirTool {
             put("commands", buildJsonArray { executed.forEach { add(JsonPrimitive(it)) } })
             put("results", buildJsonArray { outputs.forEach { add(it) } })
             put("success", !failed)
+            extraFields.forEach { (key, value) -> put(key, value) }
+            extraNote?.let { put("note", it) }
         }.toString()
         return ToolResult(text, isError = failed)
     }
