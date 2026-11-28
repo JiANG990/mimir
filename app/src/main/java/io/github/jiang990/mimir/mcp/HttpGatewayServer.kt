@@ -259,6 +259,7 @@ class HttpGatewayServer(
     }.getOrDefault(false)
 
     private fun acceptLoop() {
+        LogBus.info("accept 循环开始（${Thread.currentThread().name}）")
         // 防御性：accept 循环本身绝不能因任何异常退出，否则监听还在但没人 accept，
         // backlog 塞满后客户端表现为「TCP 握手超时」（真机复现过）
         while (running) {
@@ -273,6 +274,9 @@ class HttpGatewayServer(
                     if (!msg.contains("Socket closed", ignoreCase = true)) LogBus.warn("accept 失败：$msg")
                     runCatching { Thread.sleep(50) }
                     continue
+                }
+                runCatching {
+                    LogBus.info("accept 成功：${accepted.inetAddress?.hostAddress}:${accepted.port}")
                 }
                 try {
                     Thread({ handleConnection(accepted) }, "mimir-http-conn").apply {

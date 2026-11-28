@@ -25,6 +25,11 @@ class MimirApp : Application() {
         System.setProperty("java.net.preferIPv4Stack", "true")
         instance = this
 
+        // 日志同时落盘：/sdcard/Android/data/io.github.jiang990.mimir/files/mimir.log
+        // 出问题时可绕过 UI 直接读，排查不依赖用户截图。
+        val logDir = getExternalFilesDir(null) ?: filesDir
+        io.github.jiang990.mimir.log.LogBus.attachFileSink(java.io.File(logDir, "mimir.log"))
+
         settings = SettingsStore(this)
         tokenStore = TokenStore(settings.dataStore)
 

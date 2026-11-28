@@ -35,6 +35,20 @@ object LogBus {
     private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
     val entries: StateFlow<List<LogEntry>> = _entries
 
+    /** 落盘文件：进程内日志同时写一份，出问题时不依赖 UI、可直接用 root 读。 */
+    @Volatile
+    private var logFile: java.io.File? = null
+
+    private val timeFormat = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+
+    fun attachFileSink(file: java.io.File) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            if (file.length() > 512 * 1024) file.delete()
+        }
+        logFile = file
+    }
+
     fun add(entry: LogEntry) {
         when (entry.level) {
             LogLevel.INFO -> Log.i(TAG, render(entry))
@@ -42,6 +56,12 @@ object LogBus {
             LogLevel.ERROR -> Log.e(TAG, render(entry))
         }
         _entries.update { current -> (listOf(entry) + current).take(MAX_ENTRIES) }
+        logFile?.let { file ->
+            runCatching {
+                val line = "${timeFormat.format(java.util.Date(entry.time))} ${entry.level} ${render(entry)}\n"
+                file.appendText(line)
+            }
+        }
     }
 
     fun info(summary: String, sourceIp: String? = null, tool: String? = null, backend: String? = null) {
