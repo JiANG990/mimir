@@ -5,6 +5,7 @@ import android.os.SystemClock
 import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.log.LogEntry
 import io.github.jiang990.mimir.log.LogLevel
+import io.github.jiang990.mimir.privilege.Level
 import io.github.jiang990.mimir.privilege.PrivBackend
 import io.github.jiang990.mimir.privilege.RestrictedBackend
 import io.github.jiang990.mimir.security.Redactor
@@ -114,7 +115,7 @@ class ToolRegistry(
      */
     suspend fun call(tool: MimirTool, args: JsonObject, sourceIp: String?): ToolResult {
         val backend = effectiveBackend()
-        if (backend.level == PrivBackend.Level.RESTRICTED && tool.requiredCaps.isNotEmpty()) {
+        if (backend.level == Level.RESTRICTED && tool.requiredCaps.isNotEmpty()) {
             val text = "当前没有可用的特权后端"
             LogBus.add(
                 LogEntry(level = LogLevel.WARN, sourceIp = sourceIp, tool = tool.name, summary = text, isError = true)
