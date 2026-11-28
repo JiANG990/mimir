@@ -15,6 +15,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 
@@ -539,8 +540,9 @@ class HttpGatewayServer(
                 if (status != null) {
                     when {
                         status in 200..299 -> {
-                            GatewayState.httpSelfCheck.value = "AF_INET 实际监听 $actual（自检通过）"
+                            GatewayState.httpSelfCheck.value = "实际监听 $actual（自检通过）"
                             LogBus.info("HTTP 自检通过：$connectHost:$port/health")
+                            probeExternalAddresses()
                             return@Thread
                         }
 
@@ -569,6 +571,33 @@ class HttpGatewayServer(
         }, "mimir-http-selfcheck").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    /**
+     * 逐个探测本机非回环 IPv4 地址上的 /health。
+     * 回环通只说明进程内部能用；外部地址通不通必须自己测，否则只能靠猜外部客户端。
+     */
+    private fun probeExternalAddresses() {
+        val addresses = runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<java.net.Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .distinct()
+        }.getOrDefault(emptyList())
+        if (addresses.isEmpty()) {
+            LogBus.warn("外部地址自检：没有可用的非回环 IPv4 地址")
+            return
+        }
+        for (addr in addresses) {
+            val status = runCatching { selfCheckOnce(addr) }.getOrNull()
+            if (status != null) {
+                LogBus.info("外部地址自检 $addr:$port → HTTP $status")
+            } else {
+                LogBus.warn("外部地址自检 $addr:$port → 连接失败（该地址目前到不了本机服务）")
+            }
         }
     }
 
