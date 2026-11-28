@@ -3,14 +3,14 @@
 import os
 from PIL import Image
 
-SRC = "/root/.dsh/attachments/v1/objects/36/3611130b95d41f87479633846545cb0557f4308953a26fd90387c3e3540170cb"
+SRC = "/root/.dsh/attachments/v1/objects/1d/1d792c91c2ed62f92f9416557f1f0165e0f3821a9c7cb9351d67d13e66f2cc36"
 RES = "/root/workspace/mcp-gateway/app/src/main/res"
 
 # legacy: 48dp
 LEGACY = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
 # adaptive foreground: 108dp 画布，内容按 66dp 缩放居中
 ADAPTIVE = {"mdpi": 108, "hdpi": 162, "xhdpi": 216, "xxhdpi": 324, "xxxhdpi": 432}
-BG = (23, 37, 58, 255)  # 深蓝底，与源图背景一致
+BG = (255, 252, 243, 255)  # 新图标浅底，取自源图角落
 
 src = Image.open(SRC).convert("RGBA")
 side = min(src.size)
