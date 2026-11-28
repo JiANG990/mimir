@@ -22,3 +22,6 @@ gradle/wrapper/gradle-wrapper.jar
 
 # 日志 / 临时文件
 *.log
+
+# api-check 的文档缓存
+.cache/
