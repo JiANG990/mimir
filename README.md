@@ -2,12 +2,14 @@
 
 Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器，把 shell、日志、截图、输入等整机能力暴露给局域网内的 MCP 客户端（例如 iPhone 上的 Claude Code / MCP 客户端），用于「远程开发 Android App」的闭环。
 
-> 本仓库当前是 **M1 骨架**：前台服务 + Ktor MCP 服务 + 传输/安全三层中间件 + Root 后端 + 2 个真实工具。完整设计见 [docs/design.md](docs/design.md)。
+> **本项目由 AI 编写与维护。** 代码、设计文档、提交记录与发布产物均由 AI 代理（DeepSeek Harness 上的 coding agent）生成，人类只负责提需求、评审和真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
+
+> 本仓库当前是 **M1 骨架**：前台服务 + 手写 HTTP/1.1 MCP 服务 + 传输/安全三层中间件 + Root 后端 + 2 个真实工具。完整设计见 [docs/design.md](docs/design.md)。
 
 ## M1 已实现
 
 - `GatewayService` 前台服务（`specialUse`、`START_STICKY`、partial wakelock），启动/停止、开机 best-effort 恢复
-- Ktor 3.0.1 + CIO 的 Streamable HTTP（`POST /mcp`），实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `ping`
+- 手写 HTTP/1.1 传输（`android.system.Os` AF_INET socket，非 Ktor）：`GET /health` + `POST /mcp`，Streamable HTTP 语义，实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `ping`
 - `Mcp-Session-Id` 会话（30 分钟过期、最多 32 个、重置令牌清空全部会话）
 - 安全三层：网段白名单（TCP peer address，不读 `X-Forwarded-For`，未命中 403 无 body）→ 限速 60 req/min/IP → Bearer 令牌（Keystore AES-GCM 加密存储、常量时间比较）；连续 5 次 401 冷却 10 分钟（期间 403）
 - 特权后端：Root（libsu，uid 0）自动探测；Shizuku 为 M5 占位；无特权降级受限档
@@ -17,10 +19,10 @@ Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器
 ## 目录结构
 
 ```
-mcp-gateway/
-├── app/src/main/java/io/github/jiang990/heimdall/
+mimir/
+├── app/src/main/java/io/github/jiang990/mimir/
 │   ├── MainActivity.kt
-│   ├── HeimdallApp.kt                 # Application：DataStore / TokenStore / libsu 初始化
+│   ├── MimirApp.kt                 # Application：DataStore / TokenStore / libsu 初始化
 │   ├── ui/                        # Compose 三页
 │   ├── service/                   # GatewayService、BootReceiver
 │   ├── mcp/                       # JsonRpc、McpServer、SessionStore、HttpGatewayServer
