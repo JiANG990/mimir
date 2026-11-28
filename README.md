@@ -140,7 +140,7 @@ curl -s http://127.0.0.1:8848/mcp \
 | `perf` | debug | sensitive | mem / gfx / cpu / threads 采样摘要 |
 | `activity` | debug | sensitive | 当前 Activity / 窗口 / 焦点 |
 | `monkey` | debug | dangerous | 限制单包、拒绝系统应用、事件数上限 1000 |
-| `net` | apps | safe | links / routes / dns / conns，用于裁定「网络是否真的通」 |
+| `net` | apps | sensitive | 只读：links / routes / dns / conns；每条都带 `source` 与 `degraded`，拿不到真实数据时显式标记而不是返回空值 |
 | `wait` | apps | safe | 等端口/包/日志正则，命中即返回 |
 | `mcp_apps` | apps | safe | 已发现的 App MCP 端点（代理路由后续版本提供）|
 
