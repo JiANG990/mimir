@@ -23,7 +23,6 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
-import kotlinx.coroutines.runBlocking
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -74,11 +73,37 @@ class HttpGatewayServer(
         server.start(wait = false)
         engine = server
         GatewayState.httpSelfCheck.value = null
-        LogBus.info("HTTP 服务已监听 $bindHost:$port（${familyOf(bindHost)}）")
 
-        // 3) 监听成功 ≠ 真能连上：真机上出现过 ss 显示 LISTEN 但客户端连接超时，
-        //    所以启动后必须从本进程自连接一次 /health 验证
-        runSelfCheck(server, bindHost)
+        // 3) Ktor 的 bind 发生在引擎协程里，start() 会立即返回；bind 失败只会抛在别的协程里被吞掉，
+        //    所以这里必须自己核对内核监听表，确认 8848 真的 LISTEN 了，否则不能显示绿。
+        when (awaitListenerReady(port)) {
+            ProbeState.READY -> {
+                LogBus.info("HTTP 服务已监听 $bindHost:$port（${familyOf(bindHost)}，已核对内核监听表）")
+                runSelfCheck(server, bindHost)
+            }
+
+            ProbeState.NOT_FOUND -> failStart(
+                server,
+                "【绑定失败】内核监听表找不到 $port（尝试绑定 $bindHost:$port）",
+            )
+
+            ProbeState.UNREADABLE -> {
+                // 读不到表不能当成功：退化为自检判定，但状态里要写明是权限限制
+                GatewayState.httpBindInfo.value = "无法读取内核监听表（权限限制），改用自检判定"
+                LogBus.warn("无法读取 /proc/net/tcp{,6}（权限限制），改用自检判定 $bindHost:$port")
+                runSelfCheck(server, bindHost)
+            }
+        }
+    }
+
+    /** 绑定失败：红色 + 日志，并抛出，让 GatewayService 不要把状态置成「运行中」。 */
+    private fun failStart(server: EmbeddedServer<*, *>, message: String) {
+        GatewayState.httpSelfCheck.value = message
+        GatewayState.httpBindInfo.value = message
+        LogBus.error(message)
+        engine = null
+        runCatching { server.stop(100, 300) }
+        throw IllegalStateException(message)
     }
 
     fun stop() {
@@ -130,48 +155,48 @@ class HttpGatewayServer(
     private fun familyOf(bindHost: String): String =
         if (bindHost.contains(':')) "IPv6" else "IPv4"
 
-    /** 从内核监听表读实际绑定：/proc/net/tcp 是 IPv4，/proc/net/tcp6 是 IPv6（含 v4-mapped）。 */
-    private fun detectListenerFamily(port: Int): String? {
+    private enum class ProbeState { READY, NOT_FOUND, UNREADABLE }
+
+    /**
+     * 轮询内核监听表确认端口真的 LISTEN（最多 5 次、间隔 200ms）。
+     * 监听表读不到（SELinux）返回 [ProbeState.UNREADABLE]，与「没绑上」严格区分。
+     */
+    private fun awaitListenerReady(port: Int): ProbeState {
         val portHex = String.format("%04X", port)
-        fun scan(path: String): String? = runCatching {
-            java.io.File(path).readLines().drop(1).firstOrNull { line ->
-                val parts = line.trim().split(Regex("\\s+"))
-                parts.size > 3 && parts[1].endsWith(":$portHex") && parts[3] == "0A"
-            }?.let { line ->
-                val local = line.trim().split(Regex("\\s+"))[1]
-                "$path=$local"
+        var anyReadable = false
+        repeat(5) { attempt ->
+            var foundDesc: String? = null
+            for (path in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
+                val lines = runCatching { java.io.File(path).readLines() }.getOrNull() ?: continue
+                anyReadable = true
+                val hit = lines.drop(1).firstOrNull { line ->
+                    val parts = line.trim().split(Regex("\\s+"))
+                    parts.size > 3 && parts[1].endsWith(":$portHex") && parts[3] == "0A"
+                } ?: continue
+                val local = hit.trim().split(Regex("\\s+"))[1]
+                foundDesc = (foundDesc?.plus(", ") ?: "") + "$path=$local"
             }
-        }.getOrNull()
-        val v4 = scan("/proc/net/tcp")
-        val v6 = scan("/proc/net/tcp6")
-        return when {
-            v4 != null && v6 != null -> "$v4, $v6"
-            v4 != null -> v4
-            v6 != null -> v6
-            else -> null
+            if (foundDesc != null) {
+                GatewayState.httpBindInfo.value = foundDesc
+                LogBus.info("HTTP 实际监听：$foundDesc")
+                return ProbeState.READY
+            }
+            if (attempt < 4) Thread.sleep(200)
         }
+        return if (anyReadable) ProbeState.NOT_FOUND else ProbeState.UNREADABLE
     }
 
-    /** 启动后自检：本进程连一次 127.0.0.1:port/health，失败则红字提示而不是静默成功。 */
+    /** 启动后自检：本进程连一次实际监听的 host:port/health，失败则红字提示而不是静默成功。 */
     private fun runSelfCheck(server: EmbeddedServer<*, *>, bindHost: String) {
+        // 通配地址不能直接连，回环自检用 127.0.0.1；日志里写的仍是实际配置的 host
+        val connectHost = if (bindHost == "0.0.0.0" || bindHost == "::") "127.0.0.1" else bindHost
         Thread({
-            // 先落一次「实际监听」诊断：connector 配置 + 内核监听表（IPv4 / v4-mapped 一眼可见）
-            runCatching {
-                Thread.sleep(200)
-                val connectors = runBlocking { server.engine.resolvedConnectors() }
-                    .joinToString { it.toString() }
-                val family = detectListenerFamily(port) ?: "未在监听表中找到 $port"
-                val info = "connector=$connectors；内核监听表：$family（期望 127.0.0.1:$port）"
-                GatewayState.httpBindInfo.value = info
-                LogBus.info("HTTP 实际监听：$info")
-            }
-
             val deadline = SystemClock.elapsedRealtime() + 8_000
             var lastError = "尚未建立连接"
             var lastStage = "自检连接失败"
             while (SystemClock.elapsedRealtime() < deadline) {
                 if (engine !== server) return@Thread // 已被停止或替换
-                val result = runCatching { selfCheckOnce() }
+                val result = runCatching { selfCheckOnce(connectHost) }
                 val status = result.getOrNull()
                 if (status != null) {
                     when {
@@ -201,7 +226,7 @@ class HttpGatewayServer(
                 }
                 Thread.sleep(250)
             }
-            val message = "【$lastStage】监听已建立但自连接 127.0.0.1:$port/health 失败：$lastError；" +
+            val message = "【$lastStage】监听已建立但自连接 $connectHost:$port/health 失败：$lastError；" +
                 "请检查系统防火墙 / 应用后台限制"
             GatewayState.httpSelfCheck.value = message
             LogBus.error(message)
@@ -209,14 +234,14 @@ class HttpGatewayServer(
     }
 
     /** 返回 /health 的 HTTP 状态码；连不上直接抛异常。 */
-    private fun selfCheckOnce(): Int {
+    private fun selfCheckOnce(connectHost: String): Int {
         val token = tokenStore.current()
         Socket().use { socket ->
-            socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 1_500)
+            socket.connect(InetSocketAddress(InetAddress.getByName(connectHost), port), 1_500)
             socket.soTimeout = 1_500
             val request = buildString {
                 append("GET /health HTTP/1.1\r\n")
-                append("Host: 127.0.0.1:$port\r\n")
+                append("Host: $connectHost:$port\r\n")
                 if (!token.isNullOrEmpty()) append("Authorization: Bearer $token\r\n")
                 append("Connection: close\r\n\r\n")
             }
