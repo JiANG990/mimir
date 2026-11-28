@@ -65,85 +65,141 @@ class HttpGatewayServer(
 
     private enum class ProbeState { READY, NOT_FOUND, UNREADABLE }
 
+    /** 串行化 start/stop：避免两个线程同时 bind 同一个端口（前一个已 bind 未 listen 时会 EADDRINUSE）。 */
+    private val socketLock = Any()
+
     fun start() {
-        // 先停旧监听：旧 fd 不释放会让新 bind 失败或残留旧 socket
-        stop()
+        synchronized(socketLock) { startLocked() }
+    }
+
+    private fun startLocked() {
+        // 先停旧监听并确保 fd 已 close（幂等）
+        stopLocked()
 
         val bindAddress = resolveBindAddress()
-        var socket: FileDescriptor? = null
-        val fd = try {
-            val created = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
-            socket = created
-            // 明确是 AF_INET socket；SO_REUSEADDR 便于重启后立即重绑
-            Os.setsockoptInt(created, OsConstants.SOL_SOCKET, OsConstants.SO_REUSEADDR, 1)
-            Os.bind(created, bindAddress, port)
-            Os.listen(created, 64)
-            created
-        } catch (t: Throwable) {
-            socket?.let { runCatching { Os.close(it) } }
-            val inUse = (t as? ErrnoException)?.errno == OsConstants.EADDRINUSE
-            failStart(
-                if (inUse) {
-                    "【绑定失败】端口 $port 被占用，请换一个端口"
-                } else {
-                    "【绑定失败】无法在 ${bindAddress.hostAddress}:$port 建立 AF_INET 监听：${errText(t)}"
+        try {
+            val fd = openListeningSocket(bindAddress)
+            listenFd = fd
+            running = true
+
+            // 真实绑定地址来自 getsockname，不是回显入参
+            val actual = runCatching {
+                (Os.getsockname(fd) as? InetSocketAddress)?.let { "${it.address?.hostAddress}:${it.port}" }
+            }.getOrNull() ?: "${bindAddress.hostAddress}:$port"
+            val bindInfo = "AF_INET 实际监听 $actual（fd=${fdNumber(fd)}，getsockname）"
+            GatewayState.httpBindInfo.value = bindInfo
+            LogBus.info("HTTP 服务已监听 $bindInfo")
+
+            // 与内核监听表交叉核对；读不到表（SELinux）只告警，不阻断监听
+            when (awaitListenerReady(port)) {
+                ProbeState.NOT_FOUND -> failStart("【绑定失败】内核监听表找不到 $port（AF_INET 绑定 $actual）")
+                ProbeState.UNREADABLE -> {
+                    GatewayState.httpBindInfo.value = "$bindInfo；无法读取内核监听表（权限限制）"
+                    LogBus.warn("无法读取内核监听表（权限限制），已用 getsockname 确认 $actual")
                 }
-            )
-        }
 
-        listenFd = fd
-        running = true
-
-        // 真实绑定地址来自 getsockname，不是回显入参
-        val actual = runCatching {
-            (Os.getsockname(fd) as? InetSocketAddress)?.let { "${it.address?.hostAddress}:${it.port}" }
-        }.getOrNull() ?: "${bindAddress.hostAddress}:$port"
-        val bindInfo = "AF_INET 实际监听 $actual（getsockname）"
-        GatewayState.httpBindInfo.value = bindInfo
-        LogBus.info("HTTP 服务已监听 $bindInfo")
-
-        // 与内核监听表交叉核对；读不到表（SELinux）只告警，不阻断监听
-        when (awaitListenerReady(port)) {
-            ProbeState.NOT_FOUND -> failStart("【绑定失败】内核监听表找不到 $port（AF_INET 绑定 $actual）", fd)
-            ProbeState.UNREADABLE -> {
-                GatewayState.httpBindInfo.value = "$bindInfo；无法读取内核监听表（权限限制）"
-                LogBus.warn("无法读取内核监听表（权限限制），已用 getsockname 确认 $actual")
+                ProbeState.READY -> Unit
             }
 
-            ProbeState.READY -> Unit
+            GatewayState.httpSelfCheck.value = null
+            acceptThread = Thread({ acceptLoop() }, "heimdall-http-accept").apply {
+                isDaemon = true
+                start()
+            }
+            runSelfCheck()
+        } catch (t: Throwable) {
+            // 任何一步失败都不留 fd；注意不要清 httpSelfCheck，否则 failStart 的红字会被抹掉
+            releaseSocket()
+            throw t
         }
+    }
 
-        GatewayState.httpSelfCheck.value = null
-        acceptThread = Thread({ acceptLoop() }, "heimdall-http-accept").apply {
-            isDaemon = true
-            start()
+    /**
+     * 建立 AF_INET 监听 socket。
+     * EADDRINUSE 时先清理本进程可能残留的监听 fd 再重试一次；仍失败才抛给用户。
+     */
+    private fun openListeningSocket(address: InetAddress): FileDescriptor {
+        var lastError: Throwable? = null
+        repeat(2) { attempt ->
+            var socket: FileDescriptor? = null
+            try {
+                socket = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
+                val fdNum = fdNumber(socket)
+                Os.setsockoptInt(socket, OsConstants.SOL_SOCKET, OsConstants.SO_REUSEADDR, 1)
+                Os.bind(socket, address, port)
+                Os.listen(socket, 64)
+                LogBus.info("bind 成功：fd=$fdNum 目标 ${address.hostAddress}:$port")
+                return socket
+            } catch (t: Throwable) {
+                lastError = t
+                LogBus.error(
+                    "bind 失败：fd=${fdNumber(socket)} 目标 ${address.hostAddress}:$port " +
+                        "${errName(t)}（第 ${attempt + 1} 次）"
+                )
+                closeQuietly(socket)
+                val inUse = (t as? ErrnoException)?.errno == OsConstants.EADDRINUSE
+                if (!inUse || attempt == 1) throw t
+                // 本进程可能有上一次没关干净的监听 fd：先清掉再重试一次
+                LogBus.warn("检测到 EADDRINUSE，先清理本进程残留监听 fd 再重试一次")
+                closeQuietly(listenFd)
+                listenFd = null
+                runCatching { Thread.sleep(50) }
+            }
         }
-        runSelfCheck()
+        throw lastError ?: IllegalStateException("bind 失败")
     }
 
     fun stop() {
-        val fd = listenFd ?: return
-        running = false
+        synchronized(socketLock) { stopLocked() }
+    }
+
+    /** 幂等停止：可重复调用，不抛异常；listen fd 一定 close。 */
+    private fun stopLocked() {
+        releaseSocket()
+        GatewayState.httpSelfCheck.value = null
+    }
+
+    /** 只释放 socket 与线程，不动 UI 状态（供失败路径使用）。 */
+    private fun releaseSocket() {
+        val fd = listenFd
         listenFd = null
-        // 关掉监听 fd 让阻塞中的 accept 退出
-        runCatching { Os.close(fd) }
+        running = false
         acceptThread?.interrupt()
         acceptThread = null
         selfCheckThread?.interrupt()
         selfCheckThread = null
-        GatewayState.httpSelfCheck.value = null
-        LogBus.info("HTTP 服务已停止")
+        if (fd != null) {
+            closeQuietly(fd)
+            LogBus.info("HTTP 服务已停止（fd=${fdNumber(fd)}）")
+        }
     }
 
     /** 绑定失败：红色 + 日志 + 抛出，让 GatewayService 不要把状态置成「运行中」。 */
-    private fun failStart(message: String, fd: FileDescriptor? = null): Nothing {
+    private fun failStart(message: String): Nothing {
         GatewayState.httpSelfCheck.value = message
         GatewayState.httpBindInfo.value = message
         LogBus.error(message)
-        running = false
-        listenFd = null
-        if (fd != null) runCatching { Os.close(fd) }
         throw IllegalStateException(message)
+    }
+
+    private fun closeQuietly(fd: FileDescriptor?) {
+        if (fd == null) return
+        runCatching { Os.close(fd) }
+    }
+
+    /** 通过 @hide 的 FileDescriptor.getInt$ 拿 fd 号，仅用于日志；拿不到就显示 ?。 */
+    private fun fdNumber(fd: FileDescriptor?): String {
+        if (fd == null) return "?"
+        return runCatching {
+            FileDescriptor::class.java.getDeclaredMethod("getInt$").apply { isAccessible = true }
+                .invoke(fd).toString()
+        }.getOrDefault("?")
+    }
+
+    private fun errName(t: Throwable): String {
+        val errno = (t as? ErrnoException)?.errno ?: return errText(t)
+        val text = runCatching { Os.strerror(errno) }.getOrNull() ?: "errno"
+        return "errno=$errno（$text）"
     }
 
     /** AF_INET 只接受 IPv4 地址；0.0.0.0 / 127.0.0.1 都是 IPv4 字面量。 */

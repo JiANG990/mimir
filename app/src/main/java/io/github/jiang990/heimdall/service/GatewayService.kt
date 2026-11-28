@@ -160,8 +160,14 @@ class GatewayService : Service() {
             sessions = sessions,
             mcp = mcpServer,
         )
-        server.start()
+        // 先挂引用再启动：启动过程中若并发 stop/重启，能关到这个实例，避免 fd 变孤儿
         httpServer = server
+        try {
+            server.start()
+        } catch (t: Throwable) {
+            if (httpServer === server) httpServer = null
+            throw t
+        }
         GatewayState.listenAddress.value = "$displayHost:${settings.port}"
         if (settings.bindLan && currentWhitelist.isEmpty) {
             LogBus.warn("已开启局域网监听但白名单为空：除回环地址外的请求都会被 403")
@@ -234,6 +240,8 @@ class GatewayService : Service() {
 
     private suspend fun stopGatewayByUser() {
         shuttingDown = true
+        // 取消进行中的启动，避免它在本函数之后又 bind 出一个孤儿监听
+        startJob?.cancel()
         runCatching { app.settings.setLastRunning(false) }
         httpServer?.stop()
         httpServer = null
