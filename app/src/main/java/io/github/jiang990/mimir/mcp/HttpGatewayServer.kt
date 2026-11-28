@@ -1,9 +1,6 @@
 package io.github.jiang990.mimir.mcp
 
 import android.os.SystemClock
-import android.system.Os
-import android.system.ErrnoException
-import android.system.OsConstants
 import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.log.LogEntry
 import io.github.jiang990.mimir.log.LogLevel
@@ -24,10 +21,11 @@ import java.net.Socket
 /**
  * Streamable HTTP 传输层（design.md §3）与三层安全中间件（design.md §4）。
  *
- * **为什么不用 Ktor CIO**：Android libcore 的 Java socket 恒为 AF_INET6（v4-mapped），
- * 真机上出现「同进程自连成功、跨进程连接超时」，因此这里用 `android.system.Os` 直接建
- * **AF_INET** socket，自己实现最小 HTTP/1.1 服务端（只支持 `GET /health` + `POST /mcp`，
- * 每连接一个请求、`Connection: close`，不支持 chunked / keep-alive / SSE）。
+ * 监听用 `java.net.ServerSocket`（与彩虹桥 sfa 的 mcp/McpServer.kt 同一套做法）：
+ * 它的 `close()` 会走 `IoBridge.closeAndSignalBlockedThreads`，能真正唤醒阻塞中的
+ * `accept()`。裸 `Os.socket` + `Os.close` 唤不醒，会出现「监听表正常、客户端握手超时、
+ * 重开报 EADDRINUSE」。HTTP/1.1 只实现 `GET /health` + `POST /mcp`，每连接一个请求、
+ * `Connection: close`，不支持 chunked / keep-alive / SSE。
  *
  * 请求处理顺序与旧实现完全一致（缺一不可）：
  * 1. 白名单：取 TCP peer address（Socket.inetAddress），**绝不读 X-Forwarded-For**；未命中 403 且无响应体；
@@ -183,12 +181,6 @@ class HttpGatewayServer(
         GatewayState.httpBindInfo.value = message
         LogBus.error(message)
         throw IllegalStateException(message)
-    }
-
-    private fun errName(t: Throwable): String {
-        val errno = (t as? ErrnoException)?.errno ?: return errText(t)
-        val text = runCatching { Os.strerror(errno) }.getOrNull() ?: "errno"
-        return "errno=$errno（$text）"
     }
 
     /** AF_INET 只接受 IPv4 地址；0.0.0.0 / 127.0.0.1 都是 IPv4 字面量。 */
