@@ -146,16 +146,27 @@ class McpServer(
                 )
                 put("mimeType", "application/json")
             })
+            add(buildJsonObject {
+                put("uri", POLICY_URI)
+                put("name", "policy")
+                put("title", "高危操作批准策略")
+                put(
+                    "description",
+                    "哪些操作会先返回 approval_required、需要外部 AI 明确批准后才执行，以及批准令牌怎么用",
+                )
+                put("mimeType", "application/json")
+            })
         })
     }
 
     private suspend fun readResource(params: JsonObject): JsonElement {
         val uri = params.stringOrNull("uri")
             ?: throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "resources/read 缺少 uri")
-        if (uri != SELF_URI) {
-            throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
+        val text = when (uri) {
+            SELF_URI -> SelfReport.text()
+            POLICY_URI -> POLICY_TEXT
+            else -> throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
         }
-        val text = SelfReport.text()
         return buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
@@ -169,6 +180,46 @@ class McpServer(
 
     private companion object {
         const val SELF_URI = "mimir://self"
+        const val POLICY_URI = "mimir://policy"
+
+        /** 批准策略的机器可读陈述；唯一事实来源仍是 tools/ApprovalPolicy.kt。 */
+        private val POLICY_TEXT: String = buildJsonObject {
+            put(
+                "how_it_works",
+                "需要批准的操作第一次调用不会执行，返回 code=approval_required 与 action/arguments/approval_token；" +
+                    "外部 AI 审阅后带 confirm:\"<approval_token>\" 且参数完全一致地再调一次才执行。令牌 5 分钟过期、用一次即失效。",
+            )
+            putJsonObject("always_allowed") {
+                put("note", "只读查询，直接执行")
+                put(
+                    "tools",
+                    buildJsonArray {
+                        listOf(
+                            "diagnose", "logcat", "env", "app_info", "net", "wait", "screen", "ui",
+                            "mcp_apps", "file[op=read|list|stat]", "pkg[op=list]", "settings[op=get]",
+                            "shell_ro", "crash", "perf", "activity",
+                        ).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    },
+                )
+            }
+            putJsonObject("requires_approval") {
+                put("note", "会改变设备状态，必须外部 AI 明确批准")
+                put(
+                    "tools",
+                    buildJsonArray {
+                        listOf(
+                            "shell", "su_shell", "file[op=write|delete]", "pkg[op=install|uninstall|stop|disable|enable]",
+                            "settings[op=put]", "input", "monkey", "job[op=start|kill]", "clipboard[op=set]",
+                            "forward[op=add|remove]",
+                        ).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    },
+                )
+            }
+            put(
+                "not_a_sandbox",
+                "这是「降低误操作」的审批闸门，不是权限沙箱；root shell 一旦批准即可做任何事，批准前请读 arguments。",
+            )
+        }.toString()
     }
 
     private fun initializeResult(): JsonObject = buildJsonObject {

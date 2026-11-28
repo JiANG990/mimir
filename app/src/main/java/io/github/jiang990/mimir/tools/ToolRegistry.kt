@@ -3,6 +3,7 @@ package io.github.jiang990.mimir.tools
 import android.content.Context
 import android.os.SystemClock
 import io.github.jiang990.mimir.log.LogBus
+import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.log.LogEntry
 import io.github.jiang990.mimir.log.LogLevel
 import io.github.jiang990.mimir.privilege.Level
@@ -44,6 +45,7 @@ class ToolRegistry(
         DiagnoseTool,
         // 核心 5
         ShellTool,
+        ShellRoTool,
         LogcatTool,
         PkgTool,
         ScreenTool,
@@ -130,6 +132,39 @@ class ToolRegistry(
                 LogEntry(level = LogLevel.WARN, sourceIp = sourceIp, tool = tool.name, summary = text, isError = true)
             )
             return ToolResult.error(text)
+        }
+
+        // 高危操作二次确认：第一次只发批准令牌与动作摘要，拿到 confirm 才真执行
+        ApprovalPolicy.requiresApproval(tool, args)?.let { action ->
+            val fingerprint = ApprovalGate.fingerprint(tool.name, args)
+            val confirm = args.stringOrNull("confirm")
+            if (confirm.isNullOrBlank()) {
+                val token = ApprovalGate.issue(tool.name, fingerprint, action)
+                val payload = buildJsonObject {
+                    put("code", "approval_required")
+                    put("tool", tool.name)
+                    put("action", action)
+                    put("arguments", args.toString())
+                    put("approval_token", token)
+                    put("expires_in_ms", 300_000)
+                    put(
+                        "next_step",
+                        "审阅 action 与 arguments；确认无误后带 \"confirm\":\"<approval_token>\" 重新调用本工具，参数必须完全一致",
+                    )
+                }.toString()
+                LogBus.warn("高危操作待批准：${tool.name} / $action", sourceIp, tool.name)
+                return ToolResult.error(payload)
+            }
+            ApprovalGate.consume(confirm, tool.name, fingerprint)?.let { reason ->
+                LogBus.warn("批准校验失败：${tool.name} / $reason", sourceIp, tool.name)
+                return ToolResult.error(
+                    buildJsonObject {
+                        put("code", "approval_invalid")
+                        put("reason", reason)
+                    }.toString(),
+                )
+            }
+            LogBus.info("高危操作已批准执行：${tool.name} / $action", sourceIp, tool.name, backend.level.label)
         }
 
         val startedAt = SystemClock.elapsedRealtime()

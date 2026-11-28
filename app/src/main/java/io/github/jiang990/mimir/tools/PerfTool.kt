@@ -20,7 +20,7 @@ import kotlin.math.round
  * - `mem`：`dumpsys meminfo <pkg>`，只回 PSS / Java / Native / Graphics 几个关键数字；
  * - `gfx`：`dumpsys gfxinfo <pkg>`，只回 Total frames / Janky frames 两行（framestats 太重，不用）；
  * - `cpu`：采样两次 `/proc/<pid>/stat`（utime+stime）由 Kotlin 侧算增量，不依赖 top 输出格式；
- * - `threads`：读 `/proc/<pid>/task/*/comm` 列线程名（不用 kill -3，避免往 logcat 灌线程栈）。
+ * - `threads`：读 `/proc/<pid>/task/<tid>/comm` 列线程名（不用 kill -3，避免往 logcat 灌线程栈）。
  *
  * 所有输出服务端裁剪，总长度控制在 8 KiB 以内。
  */

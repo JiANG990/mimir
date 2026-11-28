@@ -125,7 +125,7 @@ object WaitTool : MimirTool {
                         if (requestedTimeout > effectiveTimeout) {
                             put(
                                 "note",
-                                "网关单次调用上限 30s，实际等待被压缩到 ${effectiveTimeout}ms；" +
+                                "网关单次调用超时上限是 ${ToolRegistry.TOOL_TIMEOUT_MS}ms，实际等待被压缩到 ${effectiveTimeout}ms；" +
                                     "需要更长等待请缩短轮询粒度后重试",
                             )
                         }
@@ -134,6 +134,9 @@ object WaitTool : MimirTool {
             }
             delay(POLL_INTERVAL_MS)
         }
+        // while (true) 理论上不可达；显式返回让 withContext 的返回类型确定下来
+        @Suppress("UNREACHABLE_CODE")
+        return@withContext ToolResult.error("等待循环异常结束")
     }
 
     /** 端口是否在 LISTEN：先 `ss -ltn`，ss 缺失时回退 /proc/net/tcp 查 state=0A。 */

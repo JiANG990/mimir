@@ -1,11 +1,12 @@
 package io.github.jiang990.mimir.tools
 
-import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import io.github.jiang990.mimir.privilege.Level
+import io.github.jiang990.mimir.shell.ShellOutput
 import io.github.jiang990.mimir.shell.ShellRunner
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -17,13 +18,12 @@ import kotlinx.serialization.json.putJsonObject
  * `su_shell`（dev / dangerous）——以 root 身份执行 shell（design.md §6.1）。
  *
  * 仅 Root 后端可用：`ROOT_SHELL` 能力与 `Level.ROOT` 双重判断，Shizuku/受限档
- * 即使被误调用也直接返回错误。返回 `{stdout, stderr, exit_code, elapsed_ms}`，
- * 并附实际命令便于审计。
+ * 即使被误调用也直接返回错误。只读查询请用独立工具 `shell_ro`（本工具不再有 `readonly` 参数）。
  */
 object SuShellTool : MimirTool {
 
     override val name: String = "su_shell"
-    override val description: String = "以 root（uid 0）身份执行 shell 命令，仅 Root 后端可用，危险工具"
+    override val description: String = "以 root（uid 0）身份执行 shell 命令，仅 Root 后端可用，危险工具；只读查询请用 shell_ro"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.ROOT_SHELL)
@@ -41,11 +41,6 @@ object SuShellTool : MimirTool {
                 put("minimum", 100)
                 put("maximum", ShellRunner.MAX_TIMEOUT_MS)
                 put("default", ShellRunner.DEFAULT_TIMEOUT_MS)
-            }
-            putJsonObject("readonly") {
-                put("type", "boolean")
-                put("description", "只读模式：由服务端白名单校验，只放行查询类命令")
-                put("default", false)
             }
             putJsonObject("cwd") {
                 put("type", "string")
@@ -65,24 +60,23 @@ object SuShellTool : MimirTool {
         if (cwd.isNotEmpty() && !cwd.startsWith("/")) {
             return ToolResult.error("cwd 必须是绝对路径")
         }
-        val readOnlyRequested = args.booleanOrNull("readonly") ?: false
-        if (readOnlyRequested) {
-            ReadOnlyShell.rejectReason(cmd)?.let { return ToolResult.error(it) }
-        }
         val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
             .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
 
         val command = if (cwd.isEmpty() || cwd == "/") cmd else "cd ${quote(cwd)} && $cmd"
         val result = ctx.shell.run(command, timeoutMs)
+        val rendered = ShellOutput.render(ctx.appContext, command, result.stdout, result.stderr)
         val text = buildJsonObject {
             put("command", command)
-            put("stdout", result.stdout)
-            put("stderr", result.stderr)
+            put("stdout", rendered.stdout)
+            put("stderr", rendered.stderr)
             put("exit_code", result.exitCode)
             put("elapsed_ms", result.elapsedMs)
             put("timed_out", result.timedOut)
+            put("truncated", rendered.truncated)
+            put("full_output_path", rendered.fullOutputPath ?: JsonNull)
+            rendered.note?.let { put("note", it) }
             put("cwd", cwd.ifEmpty { "/" })
-            put("readonly", readOnlyRequested)
         }.toString()
         return ToolResult(text, isError = result.timedOut || result.exitCode != 0)
     }

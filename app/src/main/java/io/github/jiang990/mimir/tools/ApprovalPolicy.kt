@@ -1,0 +1,62 @@
+package io.github.jiang990.mimir.tools
+
+import io.github.jiang990.mimir.mcp.stringOrNull
+import kotlinx.serialization.json.JsonObject
+
+/**
+ * 哪些操作必须先经外部 AI 批准（服务端策略表，唯一事实来源）。
+ *
+ * 原则不是「一刀切只读」，而是按「会不会改变设备状态」分级：
+ * - 只读查询（list/get/stat/read/截图/net/wait/diagnose/shell_ro）直接放行；
+ * - 会写、会删、会装、会点、会重启的，先返回 `approval_required` 和一段
+ *   可审阅的动作摘要，外部 AI 明确同意后才执行。
+ *
+ * `shell` / `su_shell` 一律需要批准（只读查询已拆到独立工具 `shell_ro`）。
+ *
+ * 返回 null 表示无需批准；返回字符串就是给调用方看的「将要做什么」。
+ */
+object ApprovalPolicy {
+
+    fun requiresApproval(tool: MimirTool, args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        return when (tool.name) {
+            "shell" -> "以 shell 后端身份执行任意命令，可能改变设备状态"
+            "su_shell" -> "以 root 身份执行任意命令"
+            "shell_ro" -> null
+            "file" -> when (op) {
+                "read", "list", "stat", null -> null
+                "write" -> "写入文件 ${args.stringOrNull("path").orEmpty()}"
+                "delete" -> "删除 ${args.stringOrNull("path").orEmpty()}"
+                else -> "文件操作 $op"
+            }
+            "pkg" -> when (op) {
+                "list", null -> null
+                "install" -> "安装应用 ${args.stringOrNull("package").orEmpty()} ${args.stringOrNull("apk_path").orEmpty()}${args.stringOrNull("url").orEmpty()}"
+                "uninstall" -> "卸载 ${args.stringOrNull("package").orEmpty()}（可能连同数据一起删除）"
+                "stop" -> "强制停止 ${args.stringOrNull("package").orEmpty()}"
+                "disable" -> "禁用 ${args.stringOrNull("package").orEmpty()}"
+                "enable" -> "启用 ${args.stringOrNull("package").orEmpty()}"
+                else -> "包管理操作 $op"
+            }
+            "settings" -> when (op) {
+                "get", null -> null
+                "put" -> "修改 ${args.stringOrNull("ns").orEmpty()}/${args.stringOrNull("key").orEmpty()} = ${args.stringOrNull("value").orEmpty()}"
+                else -> "设置操作 $op"
+            }
+            "input" -> "注入输入事件（${op ?: "tap"}）"
+            "monkey" -> "对 ${args.stringOrNull("package").orEmpty()} 随机点击，可能触发付费/删除等不可逆操作"
+            "job" -> when (op) {
+                "start" -> "启动后台命令：${args.stringOrNull("cmd").orEmpty()}"
+                "kill" -> "终止后台任务 ${args.stringOrNull("job_id").orEmpty()}"
+                else -> null
+            }
+            "clipboard" -> if (op == "set") "覆盖剪贴板内容" else null
+            "download" -> null
+            "screen" -> null
+            "forward" -> if (op == "list" || op == null) null else "端口转发操作 $op"
+            "mcp_apps" -> null
+            "crash", "perf", "activity", "net", "wait", "env", "app_info", "ui", "logcat", "diagnose" -> null
+            else -> if (tool.risk == RiskLevel.DANGEROUS) "高危操作 ${tool.name}" else null
+        }
+    }
+}

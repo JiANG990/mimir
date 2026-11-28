@@ -45,6 +45,8 @@ object SelfReport {
         val lastAcceptAgoSec = if (lastAcceptMs > 0) (nowMs - lastAcceptMs) / 1000 else null
 
         val problems = mutableListOf<String>()
+        // 能力受限 ≠ 故障：读不到内核表这类是 SELinux/权限导致的能力边界，如实上报但不判 degraded
+        val limitations = mutableListOf<String>()
         if (!running) problems += "网关未运行"
         if (running && !acceptAlive) problems += "端口在监听但 accept 线程不在，连接会挂到超时"
         if (running && lastAcceptMs <= 0 && (uptimeSec ?: 0) >= NEVER_ACCEPT_ALARM_MS / 1000) {
@@ -67,13 +69,25 @@ object SelfReport {
             ?.takeIf { !it.contains("通过") }
             ?.let { problems += "监听自检：$it" }
 
+        val bindInfo = GatewayState.httpBindInfo.value.orEmpty()
+        val kernelTableReadable = !bindInfo.contains("无法读取内核监听表")
+        if (!kernelTableReadable) {
+            limitations += "读不到内核监听表（SELinux 限制，属能力受限而非故障）：监听已用 getsockname 交叉确认"
+        }
+
         val freezeCount = GatewayState.freezeCount.value
         val lastFreezeMs = GatewayState.lastFreezeElapsedMs.value
         val freezeAgoSec = if (lastFreezeMs > 0) (nowMs - lastFreezeMs) / 1000 else null
         val freezeRecent = freezeAgoSec != null && freezeAgoSec * 1000 <= FREEZE_STALE_MS
         if (freezeRecent) {
-            problems += "进程被系统冻结过 ${freezeCount} 次（最近 ${GatewayState.lastFreezeGapMs.value / 1000}s），" +
-                "后台时不会 accept，客户端表现为连接超时；请在系统设置里允许本应用后台运行"
+            val text = "进程被系统冻结过 ${freezeCount} 次（最近 ${GatewayState.lastFreezeGapMs.value / 1000}s），" +
+                "冻结期间不会 accept，客户端表现为连接超时"
+            val recovered = running && acceptAlive && (lastAcceptAgoSec ?: 99) <= 60
+            if (recovered) {
+                limitations += "$text；已恢复（现在能 accept），但仍建议在系统设置里允许本应用后台运行"
+            } else {
+                problems += "$text；当前还没恢复"
+            }
         }
 
         val recentIssues = LogBus.entries.value
@@ -83,6 +97,11 @@ object SelfReport {
         return buildJsonObject {
             put("verdict", if (problems.isEmpty()) "ok" else "degraded")
             put("problems", buildJsonArray { problems.forEach { add(JsonPrimitive(it)) } })
+            put("limitations", buildJsonArray { limitations.forEach { add(JsonPrimitive(it)) } })
+            putJsonObject("capabilities") {
+                put("kernelListenTableReadable", kernelTableReadable)
+                put("note", "false 表示读不到内核监听表，监听状态改用 getsockname 与自连接探活确认")
+            }
             putJsonObject("gateway") {
                 put("running", running)
                 put("listenAddress", GatewayState.listenAddress.value ?: "")
