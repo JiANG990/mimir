@@ -42,7 +42,7 @@ mimir/
 
 本机（手机上的 proot Ubuntu）**没有 Android SDK，不编译**；构建统一走 GitHub Actions。
 
-- CI：push 到 `main` 或手动触发 `build` workflow，产物为 `heimdall-debug-apk` artifact（可在 Actions 页下载）。
+- CI：push 到 `main` 或手动触发 `build` workflow，产物为 `mimir-debug-apk` artifact（可在 Actions 页下载）。
 - 本地构建（有 Android SDK 的机器）：
 
 ```bash
@@ -77,7 +77,7 @@ adb install -r app-debug.apk
 ```json
 {
   "mcpServers": {
-    "heimdall": {
+    "mimir": {
       "type": "http",
       "url": "http://<手机IP>:8848/mcp",
       "headers": {
