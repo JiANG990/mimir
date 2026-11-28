@@ -1,20 +1,130 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.intOrNull
+import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.shell.ShellRunner
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
- * `settings` —— 读取/写入 system/secure/global 设置。
+ * `settings`（dev / sensitive）——读取/写入 system/secure/global 设置（design.md §6.5）。
  *
- * TODO(M4)：按 docs/design.md 对应章节实现；实现后把 `implemented` 改为 true
- * 并补全 inputSchema（参数见设计文档工具清单）。
- *
- * M1 占位：`implemented = false`，默认不会出现在 tools/list，避免客户端调用必然失败。
+ * `ns` 走白名单，`key` 非空并做 shell 转义；`put` 必须显式给出 `value`
+ * （允许空字符串，但字段不能缺）。
  */
 object SettingsTool : MimirTool {
+
     override val name: String = "settings"
-    override val description: String = "读取/写入 system/secure/global 设置（M1 未实现）"
+    override val description: String = "读取或写入 Android settings（system/secure/global 三个命名空间）"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.SETTINGS)
-    override val implemented: Boolean = false
+
+    private val NAMESPACES = setOf("system", "secure", "global")
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("op") {
+                put("type", "string")
+                put("description", "get 读取 / put 写入")
+                put("enum", buildJsonArray {
+                    add(JsonPrimitive("get"))
+                    add(JsonPrimitive("put"))
+                })
+            }
+            putJsonObject("ns") {
+                put("type", "string")
+                put("description", "命名空间")
+                put("enum", buildJsonArray {
+                    listOf("system", "secure", "global").forEach { add(JsonPrimitive(it)) }
+                })
+            }
+            putJsonObject("key") {
+                put("type", "string")
+                put("description", "设置项键名，如 screen_brightness")
+            }
+            putJsonObject("value") {
+                put("type", "string")
+                put("description", "写入值；op=put 时必填（可为空字符串）")
+            }
+            putJsonObject("timeout_ms") {
+                put("type", "integer")
+                put("description", "命令超时毫秒，默认 15000，上限 30000")
+                put("minimum", 100)
+                put("maximum", ShellRunner.MAX_TIMEOUT_MS)
+                put("default", ShellRunner.DEFAULT_TIMEOUT_MS)
+            }
+        }
+        put("required", buildJsonArray {
+            add(JsonPrimitive("op"))
+            add(JsonPrimitive("ns"))
+            add(JsonPrimitive("key"))
+        })
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+            ?: return ToolResult.error("缺少参数 op")
+        val ns = args.stringOrNull("ns")?.trim()?.lowercase()
+            ?: return ToolResult.error("缺少参数 ns")
+        if (ns !in NAMESPACES) {
+            return ToolResult.error("ns 必须是 system/secure/global 之一")
+        }
+        val key = args.stringOrNull("key")
+        if (key.isNullOrBlank()) return ToolResult.error("缺少参数 key")
+        val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
+            .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
+
+        return when (op) {
+            "get" -> {
+                val result = ctx.shell.run("settings get $ns ${quote(key)}", timeoutMs)
+                if (result.timedOut) {
+                    ToolResult.error("读取设置超时（${timeoutMs}ms）")
+                } else if (result.exitCode != 0) {
+                    ToolResult.error("读取设置失败：${result.stderr.ifBlank { "exit=${result.exitCode}" }}")
+                } else {
+                    val value = result.stdout.trim()
+                    val text = buildJsonObject {
+                        put("op", "get")
+                        put("ns", ns)
+                        put("key", key)
+                        if (value.isEmpty() || value == "null") put("value", JsonNull) else put("value", value)
+                    }.toString()
+                    ToolResult.ok(text)
+                }
+            }
+            "put" -> {
+                if (!args.containsKey("value")) return ToolResult.error("缺少参数 value")
+                val value = args.stringOrNull("value") ?: ""
+                val command = "settings put $ns ${quote(key)} ${quote(value)}"
+                val result = ctx.shell.run(command, timeoutMs)
+                val success = !result.timedOut && result.exitCode == 0
+                val text = buildJsonObject {
+                    put("op", "put")
+                    put("ns", ns)
+                    put("key", key)
+                    put("value", value)
+                    put("command", command)
+                    put("stdout", result.stdout)
+                    put("stderr", result.stderr)
+                    put("exit_code", result.exitCode)
+                    put("elapsed_ms", result.elapsedMs)
+                    put("timed_out", result.timedOut)
+                    put("success", success)
+                }.toString()
+                ToolResult(text, isError = !success)
+            }
+            else -> ToolResult.error("未知 op：$op（支持 get/put）")
+        }
+    }
+
+    private fun quote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
 }

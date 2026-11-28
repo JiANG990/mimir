@@ -1,20 +1,177 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.intOrNull
+import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /**
- * `wait` —— 等待端口/包/日志命中，命中即返回。
+ * `wait`（apps / safe）——轮询等待端口 / 包 / 日志条件成立（design.md §0.4）。
  *
- * TODO(M5)：按 docs/design.md 对应章节实现；实现后把 `implemented` 改为 true
- * 并补全 inputSchema（参数见设计文档工具清单）。
+ * 轮询在 Kotlin 侧做循环：每轮只跑一条短命令（`ss -ltn` / `pm list packages` /
+ * `logcat -d -t 200`），命中即返回；单条命令的超时与 [io.github.jiang990.mimir.shell.ShellRunner]
+ * 的上限无关，因为循环本身在协程里。
  *
- * M1 占位：`implemented = false`，默认不会出现在 tools/list，避免客户端调用必然失败。
+ * 注意：网关对单次工具调用有 30s 总超时（见 ToolRegistry），所以即便允许传更大的
+ * `timeout_ms`，实际等待也会被压到 [MAX_EFFECTIVE_WAIT_MS]，结果里会注明。
  */
 object WaitTool : MimirTool {
+
     override val name: String = "wait"
-    override val description: String = "等待端口/包/日志命中，命中即返回（M1 未实现）"
+    override val description: String =
+        "轮询等待条件成立：port:<端口>（ss -ltn 监听表）、package:<包名>（pm list packages）、" +
+            "log:<正则>（logcat -d -t 200）。每 500ms 轮询一次，命中即返回 {matched,elapsed_ms,detail}，" +
+            "超时返回 error。受网关单次调用 30s 上限约束，实际最长等待约 25s。"
     override val pkg: ToolPackage = ToolPackage.APPS
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.WAIT)
-    override val implemented: Boolean = false
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("until") {
+                put("type", "string")
+                put("description", "等待条件：port:18100（端口进入 LISTEN）、package:com.x.y（包已安装）、log:正则（最近 200 行 logcat 命中）")
+            }
+            putJsonObject("timeout_ms") {
+                put("type", "integer")
+                put("description", "超时毫秒，默认 60000，上限 120000；实际等待受网关 30s 调用上限约束（约 25s）")
+                put("minimum", 500)
+                put("maximum", 120_000)
+                put("default", 60_000)
+            }
+        }
+        put("required", buildJsonArray { add(JsonPrimitive("until")) })
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
+        val until = args.stringOrNull("until")?.trim()
+        if (until.isNullOrEmpty()) {
+            return@withContext ToolResult.error("缺少参数 until（port:18100 | package:com.x | log:PATTERN）")
+        }
+        val requestedTimeout = (args.intOrNull("timeout_ms") ?: 60_000).coerceIn(500, 120_000)
+        val effectiveTimeout = requestedTimeout.coerceAtMost(MAX_EFFECTIVE_WAIT_MS)
+
+        val kind: String
+        val value: String
+        var port = 0
+        var pattern: Regex? = null
+        when {
+            until.startsWith("port:") -> {
+                kind = "port"
+                value = until.removePrefix("port:").trim()
+                val parsed = value.toIntOrNull()
+                if (parsed == null || parsed !in 1..65535) {
+                    return@withContext ToolResult.error("until 的端口非法：$value（应为 1–65535）")
+                }
+                port = parsed
+            }
+            until.startsWith("package:") -> {
+                kind = "package"
+                value = until.removePrefix("package:").trim()
+                if (value.isEmpty()) return@withContext ToolResult.error("until 缺少包名：$until")
+                if (!PACKAGE_PATTERN.matches(value)) {
+                    return@withContext ToolResult.error("until 的包名非法：$value")
+                }
+            }
+            until.startsWith("log:") -> {
+                kind = "log"
+                value = until.removePrefix("log:")
+                if (value.isBlank()) return@withContext ToolResult.error("until 缺少日志匹配串：$until")
+                pattern = try {
+                    Regex(value)
+                } catch (e: IllegalArgumentException) {
+                    return@withContext ToolResult.error("until 的日志正则非法：${e.message ?: "无法编译"}")
+                }
+            }
+            else -> return@withContext ToolResult.error("until 格式非法：$until（应为 port:… / package:… / log:…）")
+        }
+
+        val startedAt = System.currentTimeMillis()
+        while (true) {
+            val detail = when (kind) {
+                "port" -> checkPort(ctx, port)
+                "package" -> checkPackage(ctx, value)
+                else -> checkLog(ctx, pattern!!)
+            }
+            if (detail != null) {
+                return@withContext ToolResult.ok(
+                    buildJsonObject {
+                        put("matched", true)
+                        put("until", until)
+                        put("elapsed_ms", System.currentTimeMillis() - startedAt)
+                        put("detail", detail.take(400))
+                    }.toString(),
+                )
+            }
+            val elapsed = System.currentTimeMillis() - startedAt
+            if (elapsed >= effectiveTimeout) {
+                return@withContext ToolResult.error(
+                    buildJsonObject {
+                        put("matched", false)
+                        put("until", until)
+                        put("elapsed_ms", elapsed)
+                        put("requested_timeout_ms", requestedTimeout)
+                        put("effective_timeout_ms", effectiveTimeout)
+                        put("detail", "等待超时")
+                        if (requestedTimeout > effectiveTimeout) {
+                            put(
+                                "note",
+                                "网关单次调用上限 30s，实际等待被压缩到 ${effectiveTimeout}ms；" +
+                                    "需要更长等待请缩短轮询粒度后重试",
+                            )
+                        }
+                    }.toString(),
+                )
+            }
+            delay(POLL_INTERVAL_MS)
+        }
+    }
+
+    /** 端口是否在 LISTEN：先 `ss -ltn`，ss 缺失时回退 /proc/net/tcp 查 state=0A。 */
+    private suspend fun checkPort(ctx: ToolContext, port: Int): String? {
+        val result = ctx.shell.run("ss -ltn", 5_000)
+        if (result.stdout.isNotBlank()) {
+            val match = result.stdout.lines().firstOrNull { line ->
+                Regex(""":$port\b""").containsMatchIn(line)
+            }
+            if (match != null) return "监听端口 $port：${match.trim().take(200)}"
+        }
+        val hexPort = String.format("%04X", port)
+        val proc = ctx.shell.run("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null", 5_000)
+        val hit = proc.stdout.lines().firstOrNull { line ->
+            line.contains(":$hexPort ") && line.trim().split(Regex("""\s+""")).getOrNull(3) == "0A"
+        }
+        return hit?.let { "监听端口 $port（/proc/net/tcp）：${it.trim().take(200)}" }
+    }
+
+    private suspend fun checkPackage(ctx: ToolContext, pkgName: String): String? {
+        val result = ctx.shell.run("pm list packages", 8_000)
+        if (result.stdout.isBlank()) return null
+        val target = "package:$pkgName"
+        val hit = result.stdout.lines().firstOrNull { it.trim() == target }
+        return hit?.let { "已安装：$pkgName" }
+    }
+
+    private suspend fun checkLog(ctx: ToolContext, pattern: Regex): String? {
+        val result = ctx.shell.run("logcat -d -t 200", 8_000)
+        if (result.stdout.isBlank()) return null
+        val hit = result.stdout.lines().firstOrNull { pattern.containsMatchIn(it) }
+        return hit?.let { "日志命中：${it.trim().take(300)}" }
+    }
+
+    private val PACKAGE_PATTERN = Regex("""[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+""")
+
+    private const val POLL_INTERVAL_MS = 500L
+
+    /** 网关单次工具调用 30s，这里留 5s 余量，避免上层先报超时。 */
+    private const val MAX_EFFECTIVE_WAIT_MS = 25_000
 }

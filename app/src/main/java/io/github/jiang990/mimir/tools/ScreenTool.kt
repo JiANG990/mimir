@@ -1,20 +1,157 @@
 package io.github.jiang990.mimir.tools
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import io.github.jiang990.mimir.mcp.intOrNull
+import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.shell.ShellRunner
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import java.io.File
+import java.io.FileOutputStream
 
 /**
- * `screen` —— 截图（screencap / MediaProjection），返回文件路径与尺寸。
+ * `screen`（core / sensitive）——截图（design.md §6.6）。
  *
- * TODO(M4)：按 docs/design.md 对应章节实现；实现后把 `implemented` 改为 true
- * 并补全 inputSchema（参数见设计文档工具清单）。
+ * 走特权后端的 `screencap -p`，文件落在应用私有 `cacheDir`（绝对路径，Root
+ * 身份可写；同时尽力把目录放开给 shell 身份，避免 Shizuku 档写不进去）。
+ * 只返回文件路径与尺寸，不回 base64。
  *
- * M1 占位：`implemented = false`，默认不会出现在 tools/list，避免客户端调用必然失败。
+ * `scale` 小于 1 时在 App 进程内用 [Bitmap] 缩放后覆盖原文件；缩放失败则退回
+ * 原始整图，不做假报。返回的 `scaled` 字段如实反映是否真的缩放过。
  */
 object ScreenTool : MimirTool {
+
     override val name: String = "screen"
-    override val description: String = "截图（screencap / MediaProjection），返回文件路径与尺寸（M1 未实现）"
+    override val description: String = "截取当前屏幕，返回 PNG 文件路径与宽高（不返回 base64）"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.SCREEN)
-    override val implemented: Boolean = false
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("op") {
+                put("type", "string")
+                put("description", "操作类型，目前仅 capture")
+                put("enum", buildJsonArray { add(JsonPrimitive("capture")) })
+            }
+            putJsonObject("scale") {
+                put("type", "number")
+                put("description", "缩放比例，0.1–1.0，默认 0.5；1.0 表示原尺寸")
+                put("minimum", 0.1)
+                put("maximum", 1.0)
+                put("default", 0.5)
+            }
+            putJsonObject("timeout_ms") {
+                put("type", "integer")
+                put("description", "截图命令超时毫秒，默认 15000，上限 30000")
+                put("minimum", 100)
+                put("maximum", ShellRunner.MAX_TIMEOUT_MS)
+                put("default", ShellRunner.DEFAULT_TIMEOUT_MS)
+            }
+        }
+        put("required", buildJsonArray { add(JsonPrimitive("op")) })
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+            ?: return ToolResult.error("缺少参数 op")
+        if (op != "capture") return ToolResult.error("未知 op：$op（目前仅支持 capture）")
+
+        val scale = ((args["scale"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() ?: 0.5)
+            .coerceIn(0.1, 1.0)
+        val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
+            .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
+
+        return capture(ctx, scale, timeoutMs)
+    }
+
+    private suspend fun capture(ctx: ToolContext, scale: Double, timeoutMs: Int): ToolResult {
+        val cacheDir = ctx.appContext.cacheDir
+        // 尽力放开 cacheDir 权限：screencap 可能以 shell（uid 2000）身份运行。
+        cacheDir.setReadable(true, false)
+        cacheDir.setWritable(true, false)
+        cacheDir.setExecutable(true, false)
+
+        val raw = File(cacheDir, "screen-${System.currentTimeMillis()}.png")
+        val command = "screencap -p ${quote(raw.absolutePath)}"
+        val result = ctx.shell.run(command, timeoutMs)
+        if (result.timedOut) {
+            raw.delete()
+            return ToolResult.error("截图超时（${timeoutMs}ms）")
+        }
+        if (result.exitCode != 0) {
+            raw.delete()
+            return ToolResult.error(
+                "截图失败：${result.stderr.ifBlank { "exit=${result.exitCode}" }}",
+            )
+        }
+        if (!raw.exists() || raw.length() <= 0L) {
+            raw.delete()
+            return ToolResult.error("截图失败：未生成文件 ${raw.absolutePath}")
+        }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(raw.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            raw.delete()
+            return ToolResult.error("截图失败：无法解析 PNG（${raw.absolutePath}）")
+        }
+
+        var width = bounds.outWidth
+        var height = bounds.outHeight
+        var finalFile = raw
+        var scaled = false
+
+        if (scale < 0.999) {
+            val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+            val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+            val scaledFile = File(cacheDir, "screen-scaled-${System.currentTimeMillis()}.png")
+            val bitmap = BitmapFactory.decodeFile(raw.absolutePath)
+            if (bitmap != null) {
+                try {
+                    val resized = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+                    val scaledWidth = resized.width
+                    val scaledHeight = resized.height
+                    FileOutputStream(scaledFile).use { out ->
+                        resized.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                    if (resized !== bitmap) resized.recycle()
+                    if (scaledFile.length() > 0L) {
+                        width = scaledWidth
+                        height = scaledHeight
+                        finalFile = scaledFile
+                        scaled = true
+                        raw.delete()
+                    } else {
+                        scaledFile.delete()
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+        }
+
+        val text = buildJsonObject {
+            put("op", "capture")
+            put("path", finalFile.absolutePath)
+            put("width", width)
+            put("height", height)
+            put("bytes", finalFile.length())
+            put("scale", scale)
+            put("scaled", scaled)
+            put("command", command)
+        }.toString()
+        return ToolResult.ok(text)
+    }
+
+    private fun quote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
 }

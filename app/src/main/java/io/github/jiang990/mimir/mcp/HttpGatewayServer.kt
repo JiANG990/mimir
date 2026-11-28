@@ -262,7 +262,8 @@ class HttpGatewayServer(
                 val nowTick = SystemClock.elapsedRealtime()
                 val gap = nowTick - lastTick - 2_000
                 lastTick = nowTick
-                if (gap > FREEZE_GAP_MS) {
+                val frozenJustNow = gap > FREEZE_GAP_MS
+                if (frozenJustNow) {
                     GatewayState.freezeCount.value += 1
                     GatewayState.lastFreezeGapMs.value = gap
                     GatewayState.lastFreezeElapsedMs.value = nowTick
@@ -279,8 +280,9 @@ class HttpGatewayServer(
                     probeFails = 0
                     continue
                 }
-                // 线程活着不等于在 accept：每 10s 做一次自连接探活，只有真能连通才算健康
-                if (++ticks % 5 != 0) continue
+                // 线程活着不等于在 accept：正常情况下每 4s 探活一次；刚经历过冻结就立刻探活，
+                // 这样系统一解冻就能判断网关是否需要重建，不用再等一个完整周期。
+                if (!frozenJustNow && ++ticks % 2 != 0) continue
                 if (probeSelf()) {
                     if (probeFails > 0) LogBus.info("自连接探活已恢复")
                     probeFails = 0
@@ -313,7 +315,7 @@ class HttpGatewayServer(
     /** 自连接探活：能完成 TCP 握手才算「真的在 accept」。 */
     private fun probeSelf(): Boolean = runCatching {
         Socket().use {
-            it.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 1_500)
+            it.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 1_000)
         }
         true
     }.getOrDefault(false)

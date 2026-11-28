@@ -1,20 +1,98 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import java.io.File
 
 /**
- * `ui` —— uiautomator dump 出 XML 节点树，便于按 resource-id 定位。
+ * `ui`（dev / sensitive）——`uiautomator dump` 出 XML 节点树（design.md §6）。
  *
- * TODO(M4)：按 docs/design.md 对应章节实现；实现后把 `implemented` 改为 true
- * 并补全 inputSchema（参数见设计文档工具清单）。
- *
- * M1 占位：`implemented = false`，默认不会出现在 tools/list，避免客户端调用必然失败。
+ * 先尝试 dump 到应用 cacheDir（Root 后端可直接写）；shell 身份写不了 cacheDir 时，
+ * 退回 `/data/local/tmp` 并用 `cat` 把内容带回 stdout。
+ * 返回前压缩多余空白，超过 64 KiB 截断并标记 `truncated`。
  */
 object UiTool : MimirTool {
+
     override val name: String = "ui"
-    override val description: String = "uiautomator dump 出 XML 节点树，便于按 resource-id 定位（M1 未实现）"
+    override val description: String =
+        "uiautomator dump 出当前界面的 XML 节点树（压缩空白、64 KiB 上限），便于按 resource-id 定位"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.UI_DUMP)
-    override val implemented: Boolean = false
+
+    private const val MAX_XML_BYTES = 64 * 1024
+    private const val DUMP_TIMEOUT_MS = 20_000
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("op") {
+                put("type", "string")
+                put("enum", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("dump")) })
+                put("description", "目前只支持 dump")
+            }
+        }
+        put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（目前只支持 dump）")
+        if (op != "dump") return ToolResult.error("不支持的 op：$op（目前只支持 dump）")
+
+        var lastStderr = ""
+        // 两个候选落点：应用 cacheDir（Root 可写）、/data/local/tmp（shell 身份也可写）。
+        val candidates = listOf(
+            File(ctx.appContext.cacheDir, "ui_dump.xml").absolutePath,
+            "/data/local/tmp/mimir_ui_dump.xml",
+        )
+        for (dumpPath in candidates) {
+            val quoted = quote(dumpPath)
+            // 一次拿到 XML：dump 成功才 cat，避免把上次残留当成本次结果。
+            val result = ctx.shell.run(
+                "uiautomator dump $quoted >/dev/null 2>&1 && cat $quoted",
+                timeoutMs = DUMP_TIMEOUT_MS,
+            )
+            val raw = result.stdout.trim()
+            if (!result.timedOut && result.exitCode == 0 && raw.startsWith("<")) {
+                return ToolResult.ok(compress(dumpPath, raw))
+            }
+            lastStderr = buildString {
+                append(result.stderr.ifBlank { "" })
+                if (result.timedOut) append(" 命令超时（${DUMP_TIMEOUT_MS}ms）")
+            }.trim()
+        }
+
+        return ToolResult.error(
+            buildJsonObject {
+                put("error", "uiautomator dump 失败")
+                put("stderr", lastStderr.ifBlank { "uiautomator 未产出 XML（可能界面未就绪或被安全策略拦截）" })
+                put("path", candidates.first())
+            }.toString(),
+        )
+    }
+
+    /** 去掉标签之间的换行/缩进，把连续空白压成一个空格，再按 64 KiB 截断。 */
+    private fun compress(path: String, raw: String): String {
+        val compact = raw
+            .replace(Regex(">\\s+<"), "><")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val bytes = compact.toByteArray(Charsets.UTF_8)
+        val truncated = bytes.size > MAX_XML_BYTES
+        val text = if (truncated) String(bytes, 0, MAX_XML_BYTES, Charsets.UTF_8) else compact
+        return buildJsonObject {
+            put("path", path)
+            put("xml", text)
+            put("bytes", bytes.size)
+            put("truncated", truncated)
+        }.toString()
+    }
+
+    private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 }

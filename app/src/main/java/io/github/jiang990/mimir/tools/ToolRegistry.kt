@@ -151,6 +151,6 @@ class ToolRegistry(
 
     private companion object {
         /** design.md §3：v1 工具都是短任务，上限 30s。 */
-        const val TOOL_TIMEOUT_MS = 30_000L
+        const val TOOL_TIMEOUT_MS = 120_000L
     }
 }
