@@ -120,8 +120,7 @@ fun StatusScreen() {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("运行指标", style = MaterialTheme.typography.titleMedium)
                 HorizontalDivider()
-                MetricRow("监听地址", bindAddressText(running, settings.bindLan, settings.port))
-                MetricRow("可用地址", usableAddresses(running, settings.bindLan, settings.port, settings.subnets, settings.allowLoopback))
+                MetricRow("监听模式", if (settings.bindLan) "网段白名单模式" else "本机回环模式")
                 MetricRow("当前后端", backend)
                 val listen = listenStatus(httpSelfCheck, running, settings.port)
                 MetricRow(
@@ -374,43 +373,6 @@ private fun MetricRow(label: String, value: String, valueColor: Color? = null) {
             color = valueColor ?: MaterialTheme.colorScheme.onSurface,
         )
     }
-}
-
-/** 真实绑定地址：局域网模式绑 0.0.0.0，本机模式绑 127.0.0.1。 */
-private fun bindAddressText(running: Boolean, bindLan: Boolean, port: Int): String = when {
-    !running -> "未运行"
-    bindLan -> "0.0.0.0:$port"
-    else -> "127.0.0.1:$port"
-}
-
-/**
- * 对外可连地址：列出所有非回环 IPv4 网卡地址；局域网未开启时只有回环。
- *
- * 只列白名单准入的地址，避免「照着可用地址去配，连上来却是 403」。
- */
-private fun usableAddresses(
-    running: Boolean,
-    bindLan: Boolean,
-    port: Int,
-    subnets: List<String>,
-    allowLoopback: Boolean,
-): String {
-    if (!running) return "未运行"
-    if (!bindLan) return "127.0.0.1:$port"
-    val whitelist = IpWhitelist.build(subnets, allowLoopback).whitelist
-    val addresses = runCatching {
-        Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { Collections.list(it.inetAddresses).asSequence() }
-            .filterIsInstance<Inet4Address>()
-            .mapNotNull { it.hostAddress }
-            .filterNot { it.startsWith("169.254.") }
-            .distinct()
-            .filter { addr -> runCatching { whitelist.allows(addr) }.getOrDefault(false) }
-            .map { "$it:$port" }
-            .toList()
-    }.getOrDefault(emptyList())
-    return if (addresses.isEmpty()) "无（网段不在白名单）" else addresses.joinToString("、")
 }
 
 private data class ListenUi(val text: String, val error: Boolean?)

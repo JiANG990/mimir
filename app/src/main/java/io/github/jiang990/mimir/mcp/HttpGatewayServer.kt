@@ -14,6 +14,7 @@ import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -129,7 +130,7 @@ class HttpGatewayServer(
      * 建立 AF_INET 监听 socket。
      * EADDRINUSE 时先清理本进程可能残留的监听 fd 再重试一次；仍失败才抛给用户。
      */
-    private fun openListeningSocket(address: InetAddress): ServerSocket {
+    private fun openListeningSocket(address: Inet4Address): ServerSocket {
         // 用 java.net.ServerSocket 而不是裸 Os.socket：它的 close() 走
         // IoBridge.closeAndSignalBlockedThreads，能真正唤醒阻塞中的 accept()，
         // 裸 fd 的 Os.close() 唤不醒（监听表看着正常、线程却永远卡住，客户端握手超时）。
@@ -139,7 +140,13 @@ class HttpGatewayServer(
                 val socket = ServerSocket()
                 socket.reuseAddress = true
                 socket.bind(InetSocketAddress(address, port), 64)
-                LogBus.info("bind 成功：${address.hostAddress}:$port（ServerSocket）")
+                val family = if (socket.localSocketAddress is InetSocketAddress) {
+                    val local = socket.localSocketAddress as InetSocketAddress
+                    if (local.address is Inet4Address) "AF_INET" else "AF_INET6(${local.address?.hostAddress})"
+                } else {
+                    "未知"
+                }
+                LogBus.info("bind 成功：${address.hostAddress}:$port（ServerSocket，$family）")
                 return socket
             } catch (t: Throwable) {
                 lastError = t
