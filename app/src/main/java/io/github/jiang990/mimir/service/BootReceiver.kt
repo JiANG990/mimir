@@ -16,18 +16,19 @@ import kotlinx.coroutines.launch
 class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
 
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val app = context.applicationContext as? MimirApp ?: return@launch
                 if (app.settings.snapshot().lastRunning) {
-                    LogBus.info("开机自启：上次状态为运行中，尝试恢复网关")
+                    LogBus.info("开机/更新后自启：上次状态为运行中，尝试恢复网关")
                     GatewayService.start(context)
                 }
             } catch (t: Throwable) {
-                LogBus.warn("开机自启失败：${t.message ?: t.javaClass.simpleName}")
+                LogBus.warn("开机/更新后自启失败：${t.message ?: t.javaClass.simpleName}")
             } finally {
                 pendingResult.finish()
             }
