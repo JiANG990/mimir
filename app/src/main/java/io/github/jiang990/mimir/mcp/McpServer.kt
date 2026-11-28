@@ -2,6 +2,7 @@ package io.github.jiang990.mimir.mcp
 
 import io.github.jiang990.mimir.state.GatewayState
 import io.github.jiang990.mimir.tools.ToolRegistry
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
