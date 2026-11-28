@@ -259,9 +259,8 @@ class HttpGatewayServer(
                     if (!running) return
                     val errno = (t as? ErrnoException)?.errno
                     // 非阻塞监听：没有待处理连接时是正常现象，不是错误
-                    val idle = errno == OsConstants.EAGAIN ||
-                        errno == OsConstants.EWOULDBLOCK ||
-                        errno == OsConstants.EINTR
+                    // EAGAIN 与 EWOULDBLOCK 在 Linux 同值；OsConstants 没有 EWOULDBLOCK 常量
+                    val idle = errno == OsConstants.EAGAIN || errno == OsConstants.EINTR
                     if (!idle) LogBus.warn("accept 失败：${errText(t)}")
                     runCatching { Thread.sleep(if (idle) 40 else 50) }
                     continue
