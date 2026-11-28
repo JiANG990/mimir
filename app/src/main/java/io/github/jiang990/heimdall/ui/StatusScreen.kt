@@ -20,7 +20,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,9 +43,6 @@ import io.github.jiang990.heimdall.privilege.ShizukuBackend
 import io.github.jiang990.heimdall.privilege.ShizukuState
 import io.github.jiang990.heimdall.service.GatewayService
 import io.github.jiang990.heimdall.settings.GatewaySettings
-import io.github.jiang990.heimdall.settings.MAX_GATEWAY_PORT
-import io.github.jiang990.heimdall.settings.MIN_GATEWAY_PORT
-import io.github.jiang990.heimdall.settings.isValidGatewayPort
 import io.github.jiang990.heimdall.state.GatewayState
 import kotlinx.coroutines.launch
 
@@ -76,10 +72,6 @@ fun StatusScreen() {
     val rootState by manager.rootState.collectAsState()
     val shizukuState by manager.shizukuState.collectAsState()
     val detecting by manager.detecting.collectAsState()
-
-    // 端口输入框：仅当生效值变化时重置文本，避免输入中被状态刷新覆盖
-    var portText by remember(settings.port) { mutableStateOf(settings.port.toString()) }
-    var portError by remember { mutableStateOf<String?>(null) }
 
     // 电池优化豁免状态；从系统设置返回后点「刷新」重查
     val powerManager = remember { context.getSystemService(PowerManager::class.java) }
@@ -178,59 +170,6 @@ fun StatusScreen() {
                         Text("刷新状态")
                     }
                 }
-            }
-        }
-
-        // ---- 监听端口 ----
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("监听端口", style = MaterialTheme.typography.titleMedium)
-                HorizontalDivider()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = {
-                            portText = it
-                            portError = null
-                        },
-                        label = { Text("端口 $MIN_GATEWAY_PORT–$MAX_GATEWAY_PORT") },
-                        singleLine = true,
-                        isError = portError != null,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(onClick = {
-                        val value = portText.trim().toIntOrNull()
-                        portError = when {
-                            value == null -> "端口必须是数字"
-                            !isValidGatewayPort(value) -> "端口需在 $MIN_GATEWAY_PORT–$MAX_GATEWAY_PORT 之间"
-                            else -> null
-                        }
-                        if (portError == null && value != null) {
-                            scope.launch {
-                                app.settings.setPort(value)
-                                Toast.makeText(context, "端口已保存为 $value", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }) {
-                        Text("保存")
-                    }
-                }
-                portError?.let { message ->
-                    Text(
-                        text = message,
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                Text(
-                    text = "当前生效：${settings.port}；网关运行中修改会自动重启监听。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
 

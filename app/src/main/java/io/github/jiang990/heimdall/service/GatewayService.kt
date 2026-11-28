@@ -102,6 +102,7 @@ class GatewayService : Service() {
         releaseWakeLock()
         if (::backendManager.isInitialized) backendManager.shutdown()
         GatewayState.reset()
+        GatewayTileService.refresh(this)
         scope.cancel()
         super.onDestroy()
     }
@@ -150,6 +151,7 @@ class GatewayService : Service() {
 
         GatewayState.running.value = true
         GatewayState.lastError.value = null
+        GatewayTileService.refresh(this)
         updateNotification()
         LogBus.info("网关已启动：${GatewayState.listenAddress.value}，后端 ${GatewayState.backendLabel.value}")
     }
@@ -255,6 +257,7 @@ class GatewayService : Service() {
         sessions.clear()
         if (::backendManager.isInitialized) backendManager.shutdown()
         GatewayState.reset()
+        GatewayTileService.refresh(this)
         LogBus.info("网关已停止")
         stopSelf()
     }

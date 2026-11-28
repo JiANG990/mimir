@@ -38,6 +38,9 @@ import io.github.jiang990.heimdall.net.NetInfo
 import io.github.jiang990.heimdall.security.IpWhitelist
 import io.github.jiang990.heimdall.settings.DEFAULT_GATEWAY_PORT
 import io.github.jiang990.heimdall.settings.GatewaySettings
+import io.github.jiang990.heimdall.settings.MAX_GATEWAY_PORT
+import io.github.jiang990.heimdall.settings.MIN_GATEWAY_PORT
+import io.github.jiang990.heimdall.settings.isValidGatewayPort
 import kotlinx.coroutines.launch
 
 /**
@@ -56,12 +59,15 @@ fun TokenScreen() {
     var settings by remember { mutableStateOf<GatewaySettings?>(null) }
     var subnetText by remember { mutableStateOf("") }
     var subnetErrors by remember { mutableStateOf<List<String>>(emptyList()) }
+    var portText by remember { mutableStateOf("") }
+    var portError by remember { mutableStateOf<String?>(null) }
     var showResetDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val snapshot = app.settings.snapshot()
         settings = snapshot
         subnetText = snapshot.subnets.joinToString("\n")
+        portText = snapshot.port.toString()
         token = app.tokenStore.initialize()
     }
 
@@ -115,6 +121,53 @@ fun TokenScreen() {
                 }
                 Text(
                     text = "切换后正在运行的服务会自动重启监听。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                HorizontalDivider()
+                // 端口与监听范围同属「对外暴露方式」，放在同一张卡里
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = portText,
+                        onValueChange = {
+                            portText = it
+                            portError = null
+                        },
+                        label = { Text("端口 $MIN_GATEWAY_PORT–$MAX_GATEWAY_PORT") },
+                        singleLine = true,
+                        isError = portError != null,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = {
+                        val value = portText.trim().toIntOrNull()
+                        portError = when {
+                            value == null -> "端口必须是数字"
+                            !isValidGatewayPort(value) -> "端口需在 $MIN_GATEWAY_PORT–$MAX_GATEWAY_PORT 之间"
+                            else -> null
+                        }
+                        if (portError == null && value != null) {
+                            scope.launch {
+                                app.settings.setPort(value)
+                                settings = settings?.copy(port = value)
+                            }
+                        }
+                    }) {
+                        Text("保存端口")
+                    }
+                }
+                portError?.let { message ->
+                    Text(
+                        text = message,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Text(
+                    text = "当前生效：${settings?.port ?: DEFAULT_GATEWAY_PORT}；网关运行中修改会自动重启监听。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -43,6 +43,18 @@
             android:foregroundServiceType="dataSync" />
         <!-- dataSync：本服务在后台常驻一个仅局域网可达的 MCP HTTP 网关，持续收发数据 -->
 
+        <!-- 通知栏快捷设置磁贴：一键开关网关 -->
+        <service
+            android:name=".service.GatewayTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_gateway"
+            android:label="守桥人"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- Shizuku 通信通道：未安装 Shizuku 时该 Provider 不生效，pingBinder 会抛异常按「未安装」处理 -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
