@@ -83,8 +83,16 @@ class GatewayService : Service() {
             scope.launch { stopGatewayByUser() }
             return START_NOT_STICKY
         }
-        // 必须在 5 秒内进入前台；真正的初始化放到后台协程
-        startForegroundCompat(buildNotification("正在启动…"))
+        // 必须在 5 秒内进入前台；真正的初始化放到后台协程。
+        // Android 12+ 禁止后台启动前台服务：被拒时绝不能继续建监听——那会留下一个
+        // 端口在 LISTEN、线程却被系统冻结的僵尸网关（客户端全部握手超时）。
+        if (!startForegroundCompat(buildNotification("正在启动…"))) {
+            GatewayState.lastError.value = "系统不允许后台启动前台服务，网关未启动；请打开 App 或点磁贴重试"
+            LogBus.error("startForeground 被系统拒绝（后台启动限制），不建立监听")
+            GatewayState.running.value = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
         ensureStarted()
         return START_STICKY
     }
@@ -291,12 +299,17 @@ class GatewayService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun startForegroundCompat(notification: Notification) {
+    /** @return 是否真的进入前台；后台启动限制下会返回 false，调用方必须放弃启动。 */
+    private fun startForegroundCompat(notification: Notification): Boolean = try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        true
+    } catch (t: Throwable) {
+        LogBus.error("startForeground 失败：${t.javaClass.simpleName}（${t.message ?: "无信息"}）")
+        false
     }
 
     private fun buildNotification(text: String): Notification {
