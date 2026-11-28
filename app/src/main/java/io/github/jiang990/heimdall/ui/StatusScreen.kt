@@ -338,9 +338,11 @@ fun StatusScreen() {
         }
 
         httpSelfCheck?.let { message ->
+            // 成功时该行是「AF_INET 实际监听 …（自检通过）」；失败文案以【开头，才用红字
+            val failed = message.startsWith("【")
             Text(
-                text = "监听异常：$message",
-                color = MaterialTheme.colorScheme.error,
+                text = if (failed) "监听异常：$message" else message,
+                color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall,
             )
         }

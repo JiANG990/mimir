@@ -101,12 +101,13 @@ class HttpGatewayServer(
                 ProbeState.READY -> Unit
             }
 
-            GatewayState.httpSelfCheck.value = null
+            // 成功路径必须覆盖掉任何残留的【绑定失败】红字
+            GatewayState.httpSelfCheck.value = "AF_INET 实际监听 $actual"
             acceptThread = Thread({ acceptLoop() }, "heimdall-http-accept").apply {
                 isDaemon = true
                 start()
             }
-            runSelfCheck()
+            runSelfCheck(actual)
         } catch (t: Throwable) {
             // 任何一步失败都不留 fd；注意不要清 httpSelfCheck，否则 failStart 的红字会被抹掉
             releaseSocket()
@@ -390,6 +391,8 @@ class HttpGatewayServer(
             return
         }
 
+        // 先更新计数再写响应：initialize 建会话后状态页立即可见（respond 内部吞异常）
+        GatewayState.sessionCount.value = sessions.count()
         val extra = result.newSessionId
             ?.let { listOf(JsonRpc.SESSION_HEADER to it) }
             ?: emptyList()
@@ -398,7 +401,6 @@ class HttpGatewayServer(
         } else {
             respond(output, result.status, null, extra)
         }
-        GatewayState.sessionCount.value = sessions.count()
     }
 
     private fun respond(
@@ -467,7 +469,7 @@ class HttpGatewayServer(
     }
 
     /** 启动后自检：本进程连一次实际监听的 host:port/health，失败则红字提示而不是静默成功。 */
-    private fun runSelfCheck() {
+    private fun runSelfCheck(actual: String) {
         val connectHost = if (host == "0.0.0.0" || host == "::") "127.0.0.1" else host
         selfCheckThread = Thread({
             val deadline = SystemClock.elapsedRealtime() + 8_000
@@ -479,14 +481,14 @@ class HttpGatewayServer(
                 if (status != null) {
                     when {
                         status in 200..299 -> {
-                            GatewayState.httpSelfCheck.value = null
+                            GatewayState.httpSelfCheck.value = "AF_INET 实际监听 $actual（自检通过）"
                             LogBus.info("HTTP 自检通过：$connectHost:$port/health")
                             return@Thread
                         }
 
                         status == 403 -> {
                             // 回环白名单被用户关掉时也返回 403，链路本身是通的
-                            GatewayState.httpSelfCheck.value = null
+                            GatewayState.httpSelfCheck.value = "AF_INET 实际监听 $actual（自检 403：回环未放行）"
                             LogBus.warn("HTTP 自检返回 403：回环未放行，链路可达但不允许访问")
                             return@Thread
                         }
