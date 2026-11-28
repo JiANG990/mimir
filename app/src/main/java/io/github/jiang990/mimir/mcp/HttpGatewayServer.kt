@@ -4,7 +4,6 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.ErrnoException
 import android.system.OsConstants
-import android.system.StructTimeval
 import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.log.LogEntry
 import io.github.jiang990.mimir.log.LogLevel
@@ -14,13 +13,12 @@ import io.github.jiang990.mimir.security.TokenStore
 import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
-import java.io.FileDescriptor
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 
 /**
@@ -32,7 +30,7 @@ import java.net.Socket
  * 每连接一个请求、`Connection: close`，不支持 chunked / keep-alive / SSE）。
  *
  * 请求处理顺序与旧实现完全一致（缺一不可）：
- * 1. 白名单：取 TCP peer address（`Os.getpeername`），**绝不读 X-Forwarded-For**；未命中 403 且无响应体；
+ * 1. 白名单：取 TCP peer address（Socket.inetAddress），**绝不读 X-Forwarded-For**；未命中 403 且无响应体；
  * 2. 冷却：连续 5 次 401 的 IP 冷却 10 分钟，期间 403；
  * 3. 限速：每 IP 60 req/min，超出 429；
  * 4. 令牌：Bearer 常量时间比较，失败 401 并累计失败次数。
@@ -48,7 +46,7 @@ class HttpGatewayServer(
 ) {
 
     @Volatile
-    private var listenFd: FileDescriptor? = null
+    private var serverSocket: ServerSocket? = null
 
     @Volatile
     private var running = false
@@ -83,15 +81,15 @@ class HttpGatewayServer(
 
         val bindAddress = resolveBindAddress()
         try {
-            val fd = openListeningSocket(bindAddress)
-            listenFd = fd
+            val socket = openListeningSocket(bindAddress)
+            serverSocket = socket
             running = true
 
-            // 真实绑定地址来自 getsockname，不是回显入参
+            // 真实绑定地址来自 localSocketAddress，不是回显入参
             val actual = runCatching {
-                (Os.getsockname(fd) as? InetSocketAddress)?.let { "${it.address?.hostAddress}:${it.port}" }
+                (socket.localSocketAddress as? InetSocketAddress)?.let { "${it.address?.hostAddress}:${it.port}" }
             }.getOrNull() ?: "${bindAddress.hostAddress}:$port"
-            val bindInfo = "AF_INET 实际监听 $actual（fd=${fdNumber(fd)}，getsockname）"
+            val bindInfo = "实际监听 $actual（ServerSocket）"
             GatewayState.httpBindInfo.value = bindInfo
             LogBus.info("HTTP 服务已监听 $bindInfo")
 
@@ -125,31 +123,26 @@ class HttpGatewayServer(
      * 建立 AF_INET 监听 socket。
      * EADDRINUSE 时先清理本进程可能残留的监听 fd 再重试一次；仍失败才抛给用户。
      */
-    private fun openListeningSocket(address: InetAddress): FileDescriptor {
+    private fun openListeningSocket(address: InetAddress): ServerSocket {
+        // 用 java.net.ServerSocket 而不是裸 Os.socket：它的 close() 走
+        // IoBridge.closeAndSignalBlockedThreads，能真正唤醒阻塞中的 accept()，
+        // 裸 fd 的 Os.close() 唤不醒（监听表看着正常、线程却永远卡住，客户端握手超时）。
         var lastError: Throwable? = null
         repeat(2) { attempt ->
-            var socket: FileDescriptor? = null
             try {
-                socket = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
-                val fdNum = fdNumber(socket)
-                Os.setsockoptInt(socket, OsConstants.SOL_SOCKET, OsConstants.SO_REUSEADDR, 1)
-                Os.bind(socket, address, port)
-                Os.listen(socket, 64)
-                LogBus.info("bind 成功：fd=$fdNum 目标 ${address.hostAddress}:$port")
+                val socket = ServerSocket()
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress(address, port), 64)
+                LogBus.info("bind 成功：${address.hostAddress}:$port（ServerSocket）")
                 return socket
             } catch (t: Throwable) {
                 lastError = t
-                LogBus.error(
-                    "bind 失败：fd=${fdNumber(socket)} 目标 ${address.hostAddress}:$port " +
-                        "${errName(t)}（第 ${attempt + 1} 次）"
-                )
-                closeQuietly(socket)
-                val inUse = (t as? ErrnoException)?.errno == OsConstants.EADDRINUSE
-                if (!inUse || attempt == 1) throw t
-                // 本进程可能有上一次没关干净的监听 fd：先清掉再重试一次
-                LogBus.warn("检测到 EADDRINUSE，先清理本进程残留监听 fd 再重试一次")
-                closeQuietly(listenFd)
-                listenFd = null
+                LogBus.error("bind 失败：${address.hostAddress}:$port ${errText(t)}（第 ${attempt + 1} 次）")
+                if (attempt == 1) throw t
+                // 本进程可能有上一次没关干净的监听 socket：先清掉再重试一次
+                LogBus.warn("bind 失败，先清理本进程残留监听 socket 再重试一次")
+                runCatching { serverSocket?.close() }
+                serverSocket = null
                 runCatching { Thread.sleep(50) }
             }
         }
@@ -168,8 +161,8 @@ class HttpGatewayServer(
 
     /** 只释放 socket 与线程，不动 UI 状态（供失败路径使用）。 */
     private fun releaseSocket() {
-        val fd = listenFd
-        listenFd = null
+        val socket = serverSocket
+        serverSocket = null
         running = false
         acceptThread?.interrupt()
         acceptThread = null
@@ -177,12 +170,10 @@ class HttpGatewayServer(
         selfCheckThread = null
         watchdogThread?.interrupt()
         watchdogThread = null
-        if (fd != null) {
-            // close() 不会唤醒另一个线程里阻塞中的 accept()，被阻塞的 socket 会一直占着端口
-            // （「状态正常但客户端握手超时」+ 再次开启 EADDRINUSE）。shutdown 能让 accept 立刻返回。
-            runCatching { Os.shutdown(fd, OsConstants.SHUT_RDWR) }
-            closeQuietly(fd)
-            LogBus.info("HTTP 服务已停止（fd=${fdNumber(fd)}）")
+        if (socket != null) {
+            // ServerSocket.close() 会唤醒阻塞中的 accept（closeAndSignalBlockedThreads）
+            runCatching { socket.close() }
+            LogBus.info("HTTP 服务已停止（端口 $port）")
         }
     }
 
@@ -192,20 +183,6 @@ class HttpGatewayServer(
         GatewayState.httpBindInfo.value = message
         LogBus.error(message)
         throw IllegalStateException(message)
-    }
-
-    private fun closeQuietly(fd: FileDescriptor?) {
-        if (fd == null) return
-        runCatching { Os.close(fd) }
-    }
-
-    /** 通过 @hide 的 FileDescriptor.getInt$ 拿 fd 号，仅用于日志；拿不到就显示 ?。 */
-    private fun fdNumber(fd: FileDescriptor?): String {
-        if (fd == null) return "?"
-        return runCatching {
-            FileDescriptor::class.java.getDeclaredMethod("getInt$").apply { isAccessible = true }
-                .invoke(fd).toString()
-        }.getOrDefault("?")
     }
 
     private fun errName(t: Throwable): String {
@@ -288,27 +265,15 @@ class HttpGatewayServer(
         // backlog 塞满后客户端表现为「TCP 握手超时」（真机复现过）
         while (running) {
             try {
-                val fd = listenFd ?: return
-                // accept 的 peerAddress 只是出参占位；真正的 peer IP 用 getpeername 取
+                val server = serverSocket ?: return
                 val accepted = try {
-                    Os.accept(fd, InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                    server.accept()
                 } catch (t: Throwable) {
                     if (!running) return
-                    val errno = (t as? ErrnoException)?.errno
-                    // 致命错误说明这个 fd 已经没用了，继续转圈只会「线程活着但不 accept」，
-                    // 交给看门狗重建 socket
-                    if (errno == OsConstants.EBADF ||
-                        errno == OsConstants.ENOTSOCK ||
-                        errno == OsConstants.EINVAL
-                    ) {
-                        LogBus.error("accept 遇到致命错误（${errText(t)}），退出循环等看门狗重建")
-                        return
-                    }
-                    // 非阻塞监听：没有待处理连接时是正常现象，不是错误
-                    // EAGAIN 与 EWOULDBLOCK 在 Linux 同值；OsConstants 没有 EWOULDBLOCK 常量
-                    val idle = errno == OsConstants.EAGAIN || errno == OsConstants.EINTR
-                    if (!idle) LogBus.warn("accept 失败：${errText(t)}")
-                    runCatching { Thread.sleep(if (idle) 40 else 50) }
+                    // close() 造成的正常中断不算错误
+                    val msg = errText(t)
+                    if (!msg.contains("Socket closed", ignoreCase = true)) LogBus.warn("accept 失败：$msg")
+                    runCatching { Thread.sleep(50) }
                     continue
                 }
                 try {
@@ -319,7 +284,7 @@ class HttpGatewayServer(
                 } catch (t: Throwable) {
                     // 线程创建失败时不要丢 fd，更不能让异常冒泡出循环
                     LogBus.error("创建连接线程失败：${errText(t)}")
-                    closeQuietly(accepted)
+                    runCatching { accepted.close() }
                 }
             } catch (t: Throwable) {
                 if (!running) return
@@ -329,27 +294,18 @@ class HttpGatewayServer(
         }
     }
 
-    private fun handleConnection(fd: FileDescriptor) {
+    private fun handleConnection(client: Socket) {
         try {
             // 读超时，避免空闲连接长期占线程
-            runCatching {
-                Os.setsockoptTimeval(
-                    fd,
-                    OsConstants.SOL_SOCKET,
-                    OsConstants.SO_RCVTIMEO,
-                    StructTimeval.fromMillis(10_000),
-                )
-            }
+            runCatching { client.soTimeout = 10_000 }
             // peer IP 一律取自 TCP 层，绝不读代理头
-            val peerIp = runCatching {
-                (Os.getpeername(fd) as? InetSocketAddress)?.address?.hostAddress
-            }.getOrNull()
+            val peerIp = runCatching { client.inetAddress?.hostAddress }.getOrNull()
             val ip = normalizePeerAddress(peerIp ?: "0.0.0.0")
             GatewayState.connectionCount.value += 1
             GatewayState.lastPeer.value = ip
 
-            val input = FileInputStream(fd)
-            val output = FileOutputStream(fd)
+            val input = BufferedInputStream(client.getInputStream())
+            val output = client.getOutputStream()
             val request = readRequest(input)
             if (request == null) {
                 respond(output, 400, null)
@@ -364,7 +320,7 @@ class HttpGatewayServer(
         } catch (t: Throwable) {
             LogBus.warn("连接处理异常：${errText(t)}")
         } finally {
-            runCatching { Os.close(fd) }
+            runCatching { client.close() }
         }
     }
 
