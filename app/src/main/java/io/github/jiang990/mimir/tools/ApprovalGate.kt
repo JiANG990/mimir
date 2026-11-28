@@ -22,7 +22,11 @@ object ApprovalGate {
 
     private class Pending(val tool: String, val fingerprint: String, val action: String, val expiresAt: Long)
 
+    /** 已用掉的令牌，保留 5 分钟，用来区分「用过了」和「根本不存在」。 */
+    private class Used(val tool: String, val usedAt: Long)
+
     private val pending = ConcurrentHashMap<String, Pending>()
+    private val used = ConcurrentHashMap<String, Used>()
     private val counter = AtomicLong(0)
 
     /** 参数指纹：工具名 + 去掉 confirm 后的规范化 JSON，取 sha256。 */
@@ -49,12 +53,28 @@ object ApprovalGate {
         return token
     }
 
-    /** 通过返回 null；否则返回拒绝原因（令牌不存在/过期/参数不符）。 */
+    /**
+     * 通过返回 null；否则返回**具体**拒绝原因。
+     *
+     * 以前的「无效或已使用」把三种情况混成一句，调用方无法判断是重放了令牌、
+     * 还是网关重启导致令牌丢失，日志里只能看到同一句话。现在分开报。
+     */
     fun consume(token: String, tool: String, fingerprint: String): String? {
-        val entry = pending.remove(token) ?: return "批准令牌无效或已使用，请重新申请"
-        if (System.currentTimeMillis() > entry.expiresAt) return "批准令牌已过期，请重新申请"
+        val now = System.currentTimeMillis()
+        used.entries.removeIf { now - it.value.usedAt > TTL_MS }
+        val entry = pending.remove(token)
+        if (entry == null) {
+            val prior = used[token]
+            return if (prior != null) {
+                "批准令牌已在 ${(now - prior.usedAt) / 1000}s 前用于执行 ${prior.tool}，一次性令牌不能复用；请重新调用获取新令牌"
+            } else {
+                "批准令牌不存在：可能已过期、网关重启过，或从未签发；请重新调用获取新令牌"
+            }
+        }
+        if (now > entry.expiresAt) return "批准令牌已过期（有效期 ${TTL_MS / 1000}s），请重新调用获取新令牌"
         if (entry.tool != tool) return "批准令牌属于工具 ${entry.tool}，不能用于 $tool"
-        if (entry.fingerprint != fingerprint) return "参数与申请批准时不一致，请重新申请"
+        if (entry.fingerprint != fingerprint) return "参数与申请批准时不一致（令牌绑定工具名+参数指纹），请重新调用获取新令牌"
+        used[token] = Used(tool, now)
         return null
     }
 

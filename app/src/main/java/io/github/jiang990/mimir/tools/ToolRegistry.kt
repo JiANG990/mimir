@@ -158,13 +158,25 @@ class ToolRegistry(
                 return ToolResult.error(payload)
             }
             ApprovalGate.consume(confirm, tool.name, fingerprint)?.let { reason ->
-                LogBus.warn("批准校验失败：${tool.name} / $reason", sourceIp, tool.name)
-                return ToolResult.error(
-                    buildJsonObject {
-                        put("code", "approval_invalid")
-                        put("reason", reason)
-                    }.toString(),
-                )
+                // 令牌无效时不要只回一句错误：直接把重新签发的 approval_required 一起返回，
+                // 调用方照着 next_step 再调一次即可，不必自己理解牌局长什么样。
+                val retryToken = ApprovalGate.issue(tool.name, fingerprint, action)
+                val payload = buildJsonObject {
+                    put("code", "approval_required")
+                    put("tool", tool.name)
+                    put("action", action)
+                    put("arguments", args.toString())
+                    put("approval_token", retryToken)
+                    put("expires_in_ms", 300_000)
+                    put("reissued", true)
+                    put("previous_rejection", reason)
+                    put(
+                        "next_step",
+                        "上一次的 confirm 未被接受（原因见 previous_rejection）；改用上面的 approval_token 作为 confirm 重新调用，参数必须完全一致",
+                    )
+                }.toString()
+                LogBus.warn("批准校验失败，已重新签发：${tool.name} / $reason", sourceIp, tool.name)
+                return ToolResult.error(payload)
             }
             LogBus.info("高危操作已批准执行：${tool.name} / $action", sourceIp, tool.name, backend.level.label)
         }

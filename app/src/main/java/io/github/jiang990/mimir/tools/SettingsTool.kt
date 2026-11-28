@@ -4,7 +4,6 @@ import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import io.github.jiang990.mimir.shell.ShellRunner
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -90,14 +89,30 @@ object SettingsTool : MimirTool {
                 } else if (result.exitCode != 0) {
                     ToolResult.error("读取设置失败：${result.stderr.ifBlank { "exit=${result.exitCode}" }}")
                 } else {
-                    val value = result.stdout.trim()
-                    val text = buildJsonObject {
-                        put("op", "get")
-                        put("ns", ns)
-                        put("key", key)
-                        if (value.isEmpty() || value == "null") put("value", JsonNull) else put("value", value)
-                    }.toString()
-                    ToolResult.ok(text)
+                    // `settings get` 对不存在的键打印 "null"（或空串），和「键存在且值就是 null」
+                    // 无法区分；这里显式判定为 not found，不用 value:null 假装读取成功。
+                    val raw = result.stdout.trim()
+                    if (raw.isEmpty() || raw == "null") {
+                        val text = buildJsonObject {
+                            put("op", "get")
+                            put("ns", ns)
+                            put("key", key)
+                            put("found", false)
+                            put("code", "setting_not_found")
+                            put("error", "$ns/$key 不存在（settings get 返回 ${if (raw.isEmpty()) "空" else "null"}）")
+                            put("hint", "该键可能未设置或被厂商覆盖；用 settings list $ns 查看真实存在的键")
+                        }.toString()
+                        ToolResult.error(text)
+                    } else {
+                        val text = buildJsonObject {
+                            put("op", "get")
+                            put("ns", ns)
+                            put("key", key)
+                            put("found", true)
+                            put("value", raw)
+                        }.toString()
+                        ToolResult.ok(text)
+                    }
                 }
             }
             "put" -> {

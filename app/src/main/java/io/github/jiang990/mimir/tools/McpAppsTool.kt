@@ -29,6 +29,9 @@ object McpAppsTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.MCP_APPS)
 
+    /** 只返回列表与说明，没有任何写操作，标 RO 才与实际语义一致。 */
+    override val readOnly: Boolean = true
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

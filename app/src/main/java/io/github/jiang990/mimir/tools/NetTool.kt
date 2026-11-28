@@ -160,9 +160,14 @@ object NetTool : MimirTool {
             kept.add(clipped)
             used += clipped.length
         }
-        val defaults = all.filter { it == "default" || it.startsWith("default ") }
+        // Android 的路由分布在 main/local/每网络各自一张表里，default 可能出现在任何一张表，
+        // 所以必须扫全部 87 行里的 default，而不是只看第一条。
+        val defaults = all.filter { it.startsWith("default ") || it == "default" }
         val vpnDefaults = defaults.filter { line ->
             VPN_PREFIXES.any { prefix -> line.contains(" dev $prefix") }
+        }
+        val physicalDefaults = defaults.filter { line ->
+            !VPN_PREFIXES.any { prefix -> line.contains(" dev $prefix") }
         }
         val degraded = reasons.isNotEmpty()
 
@@ -177,6 +182,9 @@ object NetTool : MimirTool {
             put("returned", kept.size)
             put("truncated", kept.size < all.size)
             put("has_vpn_default", vpnDefaults.isNotEmpty())
+            put("vpn_default_routes", buildJsonArray { vpnDefaults.forEach { add(JsonPrimitive(it)) } })
+            put("physical_default_routes", buildJsonArray { physicalDefaults.forEach { add(JsonPrimitive(it)) } })
+            put("default_route_table_all", buildJsonArray { defaults.forEach { add(JsonPrimitive(it)) } })
             put("routes", buildJsonArray { kept.forEach { add(JsonPrimitive(it)) } })
         }.toString()
         return ToolResult.ok(text)
