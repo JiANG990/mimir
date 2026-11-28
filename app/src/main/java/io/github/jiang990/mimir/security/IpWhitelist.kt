@@ -47,10 +47,10 @@ class IpWhitelist private constructor(
     }
 
     /** 本机自身地址（含热点 172.19.0.1 这类网关地址）。 */
-    private fun isSelfAddress(address: InetAddress): Boolean = runCatching {
+    private fun isSelfAddress(raw: ByteArray): Boolean = runCatching {
         java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
             .flatMap { java.util.Collections.list(it.inetAddresses) }
-            .any { it.hostAddress == address.hostAddress }
+            .any { it.address.contentEquals(raw) }
     }.getOrDefault(false)
 
     data class BuildResult(
