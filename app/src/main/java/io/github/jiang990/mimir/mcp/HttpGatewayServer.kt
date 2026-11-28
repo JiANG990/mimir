@@ -128,9 +128,6 @@ class HttpGatewayServer(
             try {
                 socket = Os.socket(OsConstants.AF_INET, OsConstants.SOCK_STREAM, 0)
                 val fdNum = fdNumber(socket)
-                // close() 不会唤醒另一个线程里阻塞中的 accept()，被阻塞的 socket 会一直占着端口，
-                // 表现为「状态正常但客户端握手超时」+ 再次启动 EADDRINUSE。非阻塞 + 轮询根治。
-                Os.setNonblock(socket, true)
                 Os.setsockoptInt(socket, OsConstants.SOL_SOCKET, OsConstants.SO_REUSEADDR, 1)
                 Os.bind(socket, address, port)
                 Os.listen(socket, 64)
@@ -177,7 +174,8 @@ class HttpGatewayServer(
         watchdogThread?.interrupt()
         watchdogThread = null
         if (fd != null) {
-            // 先 shutdown 唤醒可能仍在 accept 上的线程，再 close 释放端口
+            // close() 不会唤醒另一个线程里阻塞中的 accept()，被阻塞的 socket 会一直占着端口
+            // （「状态正常但客户端握手超时」+ 再次开启 EADDRINUSE）。shutdown 能让 accept 立刻返回。
             runCatching { Os.shutdown(fd, OsConstants.SHUT_RDWR) }
             closeQuietly(fd)
             LogBus.info("HTTP 服务已停止（fd=${fdNumber(fd)}）")
