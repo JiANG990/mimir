@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 控制中心磁贴图标：圆角外框 + 中间的剑（取自 App 图标）。
-     矢量而非位图：彩虹桥 e7e48ac 的教训是位图缩放后弧线发虚，
-     描边路径在任何密度下都是干净的。 -->
+<!-- 控制中心磁贴图标：撑满图标的圆角外框 + 中间的剑（取自 App 图标）。
+     矢量而非位图：彩虹桥 e7e48ac 的教训是位图缩放后弧线发虚。
+     外框做到贴边（1.6~22.4）、描边 2.0，与彩虹桥磁贴在系统里的视觉分量一致。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:pathData="M7.6,2.6 H16.4 A5,5 0 0 1 21.4,7.6 V16.4 A5,5 0 0 1 16.4,21.4 H7.6 A5,5 0 0 1 2.6,16.4 V7.6 A5,5 0 0 1 7.6,2.6 Z"
+        android:pathData="M7.4,1.6 H16.6 A5.8,5.8 0 0 1 22.4,7.4 V16.6 A5.8,5.8 0 0 1 16.6,22.4 H7.4 A5.8,5.8 0 0 1 1.6,16.6 V7.4 A5.8,5.8 0 0 1 7.4,1.6 Z"
         android:strokeColor="#FFFFFFFF"
-        android:strokeWidth="1.7"
+        android:strokeWidth="2"
         android:fillColor="#00000000"
         android:strokeLineJoin="round" />
     <path
-        android:pathData="M12,4.4 L12.9,6.3 L12.9,13.6 L11.1,13.6 L11.1,6.3 Z M7.6,13.7 H16.4 V15 H7.6 Z M11.3,15 H12.7 V17.3 H11.3 Z M10.95,18 A1.05,1.05 0 0 1 13.05,18 A1.05,1.05 0 0 1 10.95,18 Z"
+        android:pathData="M12,4.5 L13.2,6.6 L13.2,13.3 L10.8,13.3 L10.8,6.6 Z M6.8,13.3 H17.2 V15 H6.8 Z M11.2,15 H12.8 V17.5 H11.2 Z M10.7,18.4 A1.3,1.3 0 0 1 13.3,18.4 A1.3,1.3 0 0 1 10.7,18.4 Z"
         android:fillColor="#FFFFFFFF" />
 </vector>

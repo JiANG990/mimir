@@ -25,14 +25,15 @@ Z = 3                       # 预览放大倍数
 
 def render(xml_path, px=288):
     src = open(xml_path, encoding="utf-8").read()
-    frame = re.search(r'pathData="(M7\.6[^"]+)"', src).group(1)
-    sword = re.search(r'pathData="(M12,4\.4[^"]+)"', src).group(1)
+    frames = re.findall(r'pathData="([^"]+)"', src)
+    sword = frames[1]
+    frame = frames[0]
     alpha = 0.62 if 'alpha="0.62"' in src else 1.0
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
         'viewBox="0 0 24 24">'
         f'<g opacity="{alpha}">'
-        f'<path d="{frame}" fill="none" stroke="#fff" stroke-width="1.7" '
+        f'<path d="{frame}" fill="none" stroke="#fff" stroke-width="2" '
         'stroke-linejoin="round"/>'
         f'<path d="{sword}" fill="#fff"/></g></svg>'
     )
