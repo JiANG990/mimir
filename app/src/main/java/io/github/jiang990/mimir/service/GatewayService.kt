@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.jiang990.mimir.BuildConfig
@@ -33,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -156,6 +158,7 @@ class GatewayService : Service() {
         startHttpServer(settingsSnapshot)
         startCollectors()
         acquireWakeLock()
+        keepAwakeWhileActive()
 
         GatewayState.running.value = true
         GatewayState.lastError.value = null
@@ -270,12 +273,32 @@ class GatewayService : Service() {
         stopSelf()
     }
 
+    /**
+     * 只在「最近有客户端活动」时持有 partial wakelock，并且带超时自动释放。
+     *
+     * 规范要求：wakelock 必须即用即放，长期持有可能被判为后台高耗电（真机被厂商
+     * 限流/冻结过）。这里用 acquire(timeout) 兜底，加上 [keepAwakeWhileActive] 的
+     * 空闲检测，最近 [WAKE_HOLD_AFTER_ACTIVITY_MS] 没有连接就让它自然过期。
+     */
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
         val powerManager = getSystemService(PowerManager::class.java) ?: return
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mimir:gateway").apply {
             setReferenceCounted(false)
-            acquire()
+            runCatching { acquire(WAKE_TIMEOUT_MS) }
+        }
+    }
+
+    /** 有流量就续期，长时间没连接就让 wakelock 过期，避免常驻高耗电。 */
+    private fun keepAwakeWhileActive() {
+        scope.launch {
+            while (!shuttingDown) {
+                delay(30_000)
+                val last = GatewayState.lastAcceptElapsedMs.value
+                if (last > 0 && SystemClock.elapsedRealtime() - last < WAKE_HOLD_AFTER_ACTIVITY_MS) {
+                    acquireWakeLock()
+                }
+            }
         }
     }
 
@@ -348,6 +371,12 @@ class GatewayService : Service() {
 
         private const val CHANNEL_ID = "gateway"
         private const val NOTIFICATION_ID = 8848
+
+        /** wakelock 单次持有上限，到期自动释放（规范要求不能无限期持有）。 */
+        private const val WAKE_TIMEOUT_MS = 10 * 60_000L
+
+        /** 最近这么长时间内有连接活动，才续期 wakelock。 */
+        private const val WAKE_HOLD_AFTER_ACTIVITY_MS = 10 * 60_000L
 
         fun start(context: Context) {
             val intent = Intent(context, GatewayService::class.java).setAction(ACTION_START)

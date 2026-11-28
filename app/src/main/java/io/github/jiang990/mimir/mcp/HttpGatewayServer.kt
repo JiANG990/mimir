@@ -192,6 +192,8 @@ class HttpGatewayServer(
             runCatching { socket.close() }
             LogBus.info("HTTP 服务已停止（端口 $port）")
         }
+        // 丢弃排队任务并让空闲处理线程退出；正在处理的请求由各自的 socket 超时兜底
+        runCatching { connectionPool.purge() }
     }
 
     /** 绑定失败：红色 + 日志 + 抛出，让 GatewayService 不要把状态置成「运行中」。 */
@@ -288,6 +290,16 @@ class HttpGatewayServer(
         true
     }.getOrDefault(false)
 
+    /** 连接处理线程池：核心 0、上限 MAX_CONNECTIONS、空闲 30s 回收。 */
+    private val connectionPool = java.util.concurrent.ThreadPoolExecutor(
+        0,
+        MAX_CONNECTIONS,
+        30L,
+        java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.SynchronousQueue(),
+        { r -> Thread(r, "mimir-http-conn").apply { isDaemon = true } },
+    )
+
     private fun acceptLoop() {
         LogBus.info("accept 循环开始（${Thread.currentThread().name}）")
         // 防御性：accept 循环本身绝不能因任何异常退出，否则监听还在但没人 accept，
@@ -309,13 +321,14 @@ class HttpGatewayServer(
                     LogBus.info("accept 成功：${accepted.inetAddress?.hostAddress}:${accepted.port}")
                 }
                 try {
-                    Thread({ handleConnection(accepted) }, "mimir-http-conn").apply {
-                        isDaemon = true
-                        start()
-                    }
+                    // 有界线程池：连接数超过上限时直接拒绝，避免被大量半开连接拖死（规范要求）。
+                    connectionPool.execute { runCatching { handleConnection(accepted) } }
                 } catch (t: Throwable) {
-                    // 线程创建失败时不要丢 fd，更不能让异常冒泡出循环
-                    LogBus.error("创建连接线程失败：${errText(t)}")
+                    if (t is java.util.concurrent.RejectedExecutionException) {
+                        LogBus.warn("连接数已达上限 $MAX_CONNECTIONS，拒绝新连接：${accepted.inetAddress?.hostAddress}")
+                    } else {
+                        LogBus.error("派发连接任务失败：${errText(t)}")
+                    }
                     runCatching { accepted.close() }
                 }
             } catch (t: Throwable) {
@@ -668,6 +681,9 @@ class HttpGatewayServer(
     companion object {
         /** 与彩虹桥一致的 accept backlog。 */
         private const val BACKLOG = 64
+
+        /** 同时在处理的连接上限；超出的直接关闭，避免线程与 fd 被耗尽。 */
+        private const val MAX_CONNECTIONS = 32
 
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
