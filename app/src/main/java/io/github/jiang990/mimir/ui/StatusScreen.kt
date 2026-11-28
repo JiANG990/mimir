@@ -64,6 +64,8 @@ fun StatusScreen() {
     val backendDetail by GatewayState.backendDetail.collectAsState()
     val sessionCount by GatewayState.sessionCount.collectAsState()
     val callCount by GatewayState.callCount.collectAsState()
+    val connectionCount by GatewayState.connectionCount.collectAsState()
+    val lastPeer by GatewayState.lastPeer.collectAsState()
     val lastError by GatewayState.lastError.collectAsState()
     val httpSelfCheck by GatewayState.httpSelfCheck.collectAsState()
 
@@ -133,6 +135,8 @@ fun StatusScreen() {
                 )
                 MetricRow("已连接会话", sessionCount.toString())
                 MetricRow("本次调用", callCount.toString())
+                MetricRow("累计连接", connectionCount.toString())
+                MetricRow("最近来源", lastPeer ?: "—")
             }
         }
 

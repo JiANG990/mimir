@@ -24,6 +24,12 @@ object GatewayState {
 
     val lastError = MutableStateFlow<String?>(null)
 
+    /** 累计接入的 TCP 连接数（含被白名单拒绝的），用来判断外部到底有没有打进来。 */
+    val connectionCount = MutableStateFlow(0)
+
+    /** 最近一次接入的来源 IP（TCP peer，非代理头）。 */
+    val lastPeer = MutableStateFlow<String?>(null)
+
     /** HTTP 监听自检失败原因；null = 正常。监听成功但客户端连不上时在状态页显示红字。 */
     val httpSelfCheck = MutableStateFlow<String?>(null)
 
@@ -34,6 +40,8 @@ object GatewayState {
         running.value = false
         listenAddress.value = null
         sessionCount.value = 0
+        connectionCount.value = 0
+        lastPeer.value = null
         httpSelfCheck.value = null
         httpBindInfo.value = null
     }

@@ -297,6 +297,8 @@ class HttpGatewayServer(
                 (Os.getpeername(fd) as? InetSocketAddress)?.address?.hostAddress
             }.getOrNull()
             val ip = normalizePeerAddress(peerIp ?: "0.0.0.0")
+            GatewayState.connectionCount.value += 1
+            GatewayState.lastPeer.value = ip
 
             val input = FileInputStream(fd)
             val output = FileOutputStream(fd)
@@ -305,6 +307,7 @@ class HttpGatewayServer(
                 respond(output, 400, null)
                 return
             }
+            LogBus.info("接入 $ip：${request.method} ${request.path}")
             when {
                 request.method == "GET" && request.path == "/health" -> handleHealth(ip, output)
                 request.method == "POST" && request.path == "/mcp" -> handleMcp(ip, request, output)
@@ -362,6 +365,13 @@ class HttpGatewayServer(
 
     private fun handleHealth(ip: String, output: OutputStream) {
         if (!whitelistProvider().allows(ip)) {
+            LogBus.add(
+                LogEntry(
+                    level = LogLevel.WARN,
+                    sourceIp = ip,
+                    summary = "/health 来源不在白名单内，返回 403（无 body）",
+                )
+            )
             respond(output, 403, null)
             return
         }
