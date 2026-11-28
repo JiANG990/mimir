@@ -16,6 +16,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -60,6 +61,7 @@ class ToolRegistry(
         EnvTool,
         JobTool,
         ClipboardGetTool,
+        UndoTool,
         ClipboardSetTool,
         AppInfoTool,
         ForwardTool,
@@ -154,10 +156,18 @@ class ToolRegistry(
             val confirm = args.stringOrNull("confirm")
             if (confirm.isNullOrBlank()) {
                 val token = ApprovalGate.issue(tool.name, fingerprint, action)
+                // 预检：把「会改什么」和「能不能回滚」一起交给审阅者
+                val preview = UndoStore.preview(ToolContext(appContext, backend, shellRunner), tool, args)
                 val payload = buildJsonObject {
                     put("code", "approval_required")
                     put("tool", tool.name)
                     put("action", action)
+                    if (preview != null) put("preview", preview)
+                    put(
+                        "reversible",
+                        preview?.get("reversible")?.toString()?.toBooleanStrictOrNull()
+                            ?: (tool.name in setOf("file", "settings")),
+                    )
                     put("arguments", args.toString())
                     put("approval_token", token)
                     put("expires_in_ms", 300_000)
@@ -193,16 +203,21 @@ class ToolRegistry(
             LogBus.info("高危操作已批准执行：${tool.name} / $action", sourceIp, tool.name, backend.level.label)
         }
 
+        val toolCtx = ToolContext(appContext, backend, shellRunner)
+        // 事务性：执行前落快照。拿不到快照也要让调用方知道「这一步没有退路」。
+        val snapshot = UndoStore.snapshot(toolCtx, tool, args)
+
         val startedAt = SystemClock.elapsedRealtime()
-        val result = try {
+        val raw = try {
             withTimeout(TOOL_TIMEOUT_MS) {
-                tool.call(ToolContext(appContext, backend, shellRunner), args)
+                tool.call(toolCtx, args)
             }
         } catch (e: TimeoutCancellationException) {
             ToolResult.error("工具执行超时（${TOOL_TIMEOUT_MS}ms）")
         } catch (t: Throwable) {
             ToolResult.error("工具执行异常：${t.message ?: t.javaClass.simpleName}")
         }
+        val result = decorate(raw, snapshot)
         val elapsedMs = SystemClock.elapsedRealtime() - startedAt
 
         LogBus.add(
@@ -217,6 +232,28 @@ class ToolRegistry(
             )
         )
         return result
+    }
+
+    /**
+     * 把 undo_id / reversible 合进工具结果的 JSON 对象。
+     *
+     * 只对 JSON 对象结果追加字段，非对象结果保持原样（避免破坏既有格式），
+     * 快照信息仍然写在响应头式的固定字段里。
+     */
+    private fun decorate(result: ToolResult, snapshot: UndoStore.Snapshot): ToolResult {
+        if (snapshot.undoId == null && snapshot.reversible) return result
+        return try {
+            val obj = kotlinx.serialization.json.Json.parseToJsonElement(result.text).jsonObject
+            val merged = buildJsonObject {
+                obj.entries.forEach { (k, v) -> put(k, v) }
+                snapshot.undoId?.let { put("undo_id", it) }
+                put("reversible", snapshot.reversible)
+                put("rollback_note", snapshot.note)
+            }
+            ToolResult(merged.toString(), result.isError)
+        } catch (t: Throwable) {
+            result
+        }
     }
 
     companion object {

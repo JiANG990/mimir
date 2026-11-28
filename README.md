@@ -134,6 +134,7 @@ curl -s http://127.0.0.1:8848/mcp \
 | `job` | dev | sensitive | 异步长命令，返回 job_id 轮询 |
 | `clipboard_get` | dev | sensitive | 读剪贴板（只读，Android 10+ 仅前台可读） |
 | `clipboard_set` | dev | sensitive | 写剪贴板（需批准）；中文输入只能靠它 |
+| `undo` | dev | sensitive | 列出/执行撤销点；file 写删、settings put、pkg disable 可回滚，uninstall 明确标 reversible:false |
 | `app_info` | dev | safe | 版本/签名/ABI/权限 |
 | `forward` | dev | sensitive | 仅 `list`（本机监听表）；`add/remove` 需电脑侧 adb，如实返回不支持 |
 | `crash` | debug | sensitive | dropbox / anr / tombstone 崩溃摘要，服务端裁剪 |

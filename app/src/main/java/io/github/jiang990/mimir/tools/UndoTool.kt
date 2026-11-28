@@ -1,0 +1,89 @@
+package io.github.jiang990.mimir.tools
+
+import io.github.jiang990.mimir.mcp.stringOrNull
+import io.github.jiang990.mimir.privilege.Cap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+
+/**
+ * `undo`（dev / sensitive）——查看与执行破坏性操作的撤销点。
+ *
+ * `op=list` 只读；`op=apply` 会写设备状态，因此按写操作走审批。
+ */
+object UndoTool : MimirTool {
+
+    override val name: String = "undo"
+    override val description: String =
+        "查看/执行撤销点：list 列出仍可回滚的操作（含 undo_id、过期时间、是否真的可回滚），" +
+            "apply 按 undo_id 还原（file 写/删、settings put、pkg disable）；" +
+            "uninstall / pm clear 这类本就没有回滚路径的操作会标 reversible:false"
+    override val pkg: ToolPackage = ToolPackage.DEV
+    override val risk: RiskLevel = RiskLevel.SENSITIVE
+    override val requiredCaps: Set<Cap> = setOf(Cap.FILE)
+
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+            ?: return "缺少参数 op（list|apply）"
+        if (op !in setOf("list", "apply")) return "op 非法：$op（可选 list|apply）"
+        if (op == "apply" && args.stringOrNull("undo_id").isNullOrBlank()) {
+            return "op=apply 需要参数 undo_id"
+        }
+        return null
+    }
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("op") {
+                put("type", "string")
+                put("enum", buildJsonArray {
+                    listOf("list", "apply").forEach { add(JsonPrimitive(it)) }
+                })
+                put("description", "list=查看撤销点 / apply=执行还原")
+            }
+            putJsonObject("undo_id") {
+                put("type", "string")
+                put("description", "apply 必填：破坏性操作返回的 undo_id")
+            }
+        }
+        put("required", buildJsonArray { add(JsonPrimitive("op")) })
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op.isNullOrEmpty()) return@withContext ToolResult.error("缺少参数 op（list|apply）")
+        when (op) {
+            "list" -> ToolResult.ok(UndoStore.listJson(ctx))
+            "apply" -> {
+                val id = args.stringOrNull("undo_id")?.trim()
+                if (id.isNullOrBlank()) return@withContext ToolResult.error("apply 需要参数 undo_id")
+                val error = UndoStore.apply(ctx, id)
+                if (error == null) {
+                    ToolResult.ok(
+                        buildJsonObject {
+                            put("op", "apply")
+                            put("undo_id", id)
+                            put("applied", true)
+                        }.toString(),
+                    )
+                } else {
+                    ToolResult.error(
+                        buildJsonObject {
+                            put("op", "apply")
+                            put("undo_id", id)
+                            put("applied", false)
+                            put("error", error)
+                        }.toString(),
+                    )
+                }
+            }
+            else -> ToolResult.error("不支持的 op：$op（可选 list|apply）")
+        }
+    }
+}

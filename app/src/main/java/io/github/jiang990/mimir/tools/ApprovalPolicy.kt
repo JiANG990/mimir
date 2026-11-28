@@ -56,6 +56,7 @@ object ApprovalPolicy {
                 else -> null
             }
             "clipboard_get" -> null
+            "undo" -> if (op == "apply") "还原一次破坏性操作（会写设备状态）" else null
             "clipboard_set" -> "覆盖剪贴板内容"
             "download" -> null
             "screen" -> null
