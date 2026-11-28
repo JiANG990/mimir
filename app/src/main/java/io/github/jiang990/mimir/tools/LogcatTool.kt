@@ -104,4 +104,17 @@ object LogcatTool : MimirTool {
         }.toString()
         return ToolResult.ok(text)
     }
+
+    /** 完整日志落盘，返回绝对路径；失败返回 null。 */
+    private fun spill(ctx: ToolContext, text: String): String? = try {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+            .format(java.util.Date())
+        val file = java.io.File(ctx.appContext.cacheDir, "logcat-$stamp.txt")
+        file.writeText(text)
+        file.absolutePath
+    } catch (t: Throwable) {
+        null
+    }
+
+    private const val MAX_TEXT_BYTES = 64 * 1024
 }

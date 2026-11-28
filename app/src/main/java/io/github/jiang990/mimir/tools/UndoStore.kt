@@ -218,7 +218,7 @@ object UndoStore {
         }
     }
 
-    private fun snapshotFileDelete(ctx: ToolContext, args: JsonObject): Snapshot {
+    private suspend fun snapshotFileDelete(ctx: ToolContext, args: JsonObject): Snapshot {
         val path = args.stringOrNull("path")?.trim().orEmpty()
         val file = File(path)
         val extra = buildJsonObject {
