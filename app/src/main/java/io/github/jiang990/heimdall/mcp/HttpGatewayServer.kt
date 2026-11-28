@@ -27,9 +27,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.nio.channels.ServerSocketChannel
-import java.nio.channels.StandardSocketOptions
-import java.net.StandardProtocolFamily
+import java.net.ServerSocket
 
 /**
  * Streamable HTTP 传输层（design.md §3）与三层安全中间件（design.md §4）。
@@ -108,14 +106,17 @@ class HttpGatewayServer(
         return literal
     }
 
-    /** 端口占用/权限预检：AF_INET 显式绑定一次再释放，确保 IPv4 监听确实可用。 */
+    /**
+     * 端口占用/权限预检：用 IPv4 地址显式绑定一次再释放，确认 8848 没被别的进程占着。
+     *
+     * 说明：Android SDK 没有 NIO.2 的 `ServerSocketChannel.open(ProtocolFamily)` 与
+     * `StandardSocketOptions`，无法在这里强制 AF_INET；Ktor 也只用字符串 host 建 socket。
+     * 所以这里只能做到「按 IPv4 地址预检 + 启动后自检」，socket 族由系统 NIO 决定。
+     */
     private fun preflightBind(bindHost: String) {
         try {
             val address = InetAddress.getByName(bindHost)
-            ServerSocketChannel.open(StandardProtocolFamily.INET).use { channel ->
-                channel.setOption(StandardSocketOptions.SO_REUSEADDR, true)
-                channel.bind(InetSocketAddress(address, port), 8)
-            }
+            ServerSocket(port, 8, address).use { /* 只验证能否绑定，立即释放 */ }
         } catch (t: Throwable) {
             val message = "端口 $port 预检失败（可能被其它进程占用或无权限）：" +
                 "${t.message ?: t.javaClass.simpleName}"
