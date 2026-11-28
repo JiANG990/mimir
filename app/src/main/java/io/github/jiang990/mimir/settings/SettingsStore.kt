@@ -39,7 +39,9 @@ data class GatewaySettings(
     val subnets: List<String> = emptyList(),
     /** 回环地址是否免白名单检查（design.md §4.1 默认免检） */
     val allowLoopback: Boolean = true,
-    val enabledPackages: Set<ToolPackage> = setOf(ToolPackage.CORE),
+    // 默认开核心 + 开发 + 三层补充：不开 dev/apps 时「装、跑、看、点」闭环是断的；
+    // debug 包含 monkey（会乱点、可能触发付费），保持默认关闭，需要时在能力页单独勾。
+    val enabledPackages: Set<ToolPackage> = setOf(ToolPackage.CORE, ToolPackage.DEV, ToolPackage.APPS),
     /** 仅用于 BootReceiver：上次退出时网关是否处于运行中 */
     val lastRunning: Boolean = false,
     /** 特权后端模式（自动 / 强制 Root / 强制 Shizuku） */
@@ -87,7 +89,7 @@ class SettingsStore(context: Context) {
             ?.mapNotNull { name -> runCatching { ToolPackage.valueOf(name) }.getOrNull() }
             ?.toSet()
             ?.takeIf { it.isNotEmpty() }
-            ?: setOf(ToolPackage.CORE)
+            ?: setOf(ToolPackage.CORE, ToolPackage.DEV, ToolPackage.APPS)
         return GatewaySettings(
             bindLan = this[KEY_BIND_LAN] ?: false,
             port = (this[KEY_PORT] ?: DEFAULT_GATEWAY_PORT).coerceIn(MIN_GATEWAY_PORT, MAX_GATEWAY_PORT),

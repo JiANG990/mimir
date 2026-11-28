@@ -20,7 +20,7 @@ object ApprovalPolicy {
     fun requiresApproval(tool: MimirTool, args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         return when (tool.name) {
-            "shell" -> "以 shell 后端身份执行任意命令，可能改变设备状态"
+            "shell" -> "以当前特权后端身份执行任意命令，可能改变设备状态"
             "su_shell" -> "以 root 身份执行任意命令"
             "shell_ro" -> null
             "file" -> when (op) {
