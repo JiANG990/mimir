@@ -30,6 +30,13 @@ object ForwardTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.FORWARD)
 
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op == null) return "缺少参数 op（list|add|remove）"
+        if (op !in setOf("list","add","remove")) return "op 非法：$op（可选 list|add|remove）"
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

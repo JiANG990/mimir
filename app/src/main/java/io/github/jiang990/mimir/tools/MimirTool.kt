@@ -64,6 +64,14 @@ interface MimirTool {
     /** 破坏性工具（会删数据/改系统），对应 MCP 的 destructiveHint。 */
     val destructive: Boolean get() = risk == RiskLevel.DANGEROUS
 
+    /**
+     * 参数语义校验（schema 之外的取值、必填组合校验），在**签发批准令牌之前**调用。
+     *
+     * 批准闸门的价值是「人看一眼能不能执行」，所以非法参数必须在发令牌前就被拒绝，
+     * 否则非法操作会被包装成一条看起来正常的 action 送给人审阅。返回 null 表示通过。
+     */
+    fun validate(args: JsonObject): String? = null
+
     /** 占位工具的统一 schema；实现时覆盖。 */
     fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")

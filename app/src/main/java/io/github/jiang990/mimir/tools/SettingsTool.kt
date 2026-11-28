@@ -27,6 +27,13 @@ object SettingsTool : MimirTool {
 
     private val NAMESPACES = setOf("system", "secure", "global")
 
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op == null) return "缺少参数 op（get|put）"
+        if (op !in setOf("get","put")) return "op 非法：$op（可选 get|put）"
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

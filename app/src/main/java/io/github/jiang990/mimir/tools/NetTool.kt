@@ -2,6 +2,7 @@ package io.github.jiang990.mimir.tools
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.coroutines.Dispatchers
@@ -96,9 +97,24 @@ object NetTool : MimirTool {
             }
         }
 
+        // tunl0 / ip_vti0 之类是内核自带的 IPIP/VTI 占位接口，每台 Android 都有，
+        // 它们的存在不代表有 VPN；名字以 tun 开头也会被前缀匹配到，必须显式排除。
         val vpnLinks = links.map { it.name }
-            .filter { name -> VPN_PREFIXES.any { name.startsWith(it) } }
+            .filter { name ->
+                name !in KERNEL_PLACEHOLDER_IFACES && VPN_PREFIXES.any { name.startsWith(it) }
+            }
             .distinct()
+        val placeholderLinks = links.map { it.name }.filter { it in KERNEL_PLACEHOLDER_IFACES }
+
+        // 系统级真值：VpnService 建的 VPN 走策略路由，路由表里通常看不到它的默认路由，
+        // 只有 NetworkCapabilities 的 TRANSPORT_VPN 才是权威判断。
+        val vpnTransport = try {
+            val cm = ctx.appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            cm?.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (t: Throwable) {
+            null
+        }
 
         val degraded = notes.isNotEmpty()
         val text = buildJsonObject {
@@ -107,6 +123,10 @@ object NetTool : MimirTool {
             put("degraded", degraded)
             if (degraded) put("degraded_reason", notes.joinToString("；"))
             put("has_vpn_link", vpnLinks.isNotEmpty())
+            put("has_vpn_transport", vpnTransport?.let { JsonPrimitive(it) } ?: JsonNull)
+            if (vpnLinks.isEmpty() && vpnTransport == false) {
+                put("vpn_note", "没有 VPN 网卡，系统也未报告 VPN transport：当前没有 VPN 在承载流量")
+            }
             put("vpn_links", buildJsonArray { vpnLinks.forEach { add(JsonPrimitive(it)) } })
             put("links", buildJsonArray {
                 links.take(MAX_LINKS).forEach { link ->
@@ -117,6 +137,7 @@ object NetTool : MimirTool {
                     })
                 }
             })
+            put("kernel_placeholder_ifaces", buildJsonArray { placeholderLinks.forEach { add(JsonPrimitive(it)) } })
             put("truncated", links.size > MAX_LINKS)
             if (notes.isNotEmpty()) put("notes", buildJsonArray { notes.forEach { add(JsonPrimitive(it)) } })
         }.toString()
@@ -409,6 +430,11 @@ object NetTool : MimirTool {
     }
 
     private val VPN_PREFIXES = listOf("tun", "utun", "ppp", "wg", "clat", "ipsec")
+
+    /** 内核自带、恒定存在的占位接口，不能当成 VPN 证据。 */
+    private val KERNEL_PLACEHOLDER_IFACES = setOf(
+        "tunl0", "ip_vti0", "ip6_vti0", "sit0", "gre0", "gretap0", "erspan0", "ip6tnl0",
+    )
 
     private val TCP_STATES = mapOf(
         "01" to "ESTABLISHED",

@@ -29,6 +29,15 @@ object InputTool : MimirTool {
     private const val MAX_DURATION_MS = 10_000
     private const val DEFAULT_DURATION_MS = 300
 
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op == null) return "缺少参数 op（tap|swipe|text|key）"
+        if (op !in setOf("tap", "swipe", "text", "key")) {
+            return "op 非法：$op（可选 tap|swipe|text|key）"
+        }
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

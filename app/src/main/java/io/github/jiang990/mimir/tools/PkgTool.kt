@@ -49,6 +49,15 @@ object PkgTool : MimirTool {
     /** ColorOS 预装被卸载后残留的目录前缀。 */
     private const val DEL_APP_PREFIX = "/my_stock/del-app/"
 
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op == null) return "缺少参数 op（install|uninstall|stop|disable|enable）"
+        if (op !in setOf("install", "uninstall", "stop", "disable", "enable")) {
+            return "op 非法：$op（可选 install|uninstall|stop|disable|enable）"
+        }
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

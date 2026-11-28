@@ -32,6 +32,13 @@ object FileTool : MimirTool {
 
     private const val MAX_READ_BYTES = 64 * 1024
 
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op == null) return "缺少参数 op（read|write|list|stat|delete）"
+        if (op !in setOf("read","write","list","stat","delete")) return "op 非法：$op（可选 read|write|list|stat|delete）"
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {

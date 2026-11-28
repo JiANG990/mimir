@@ -136,6 +136,18 @@ class ToolRegistry(
             return ToolResult.error(text)
         }
 
+        // 顺序必须是「校验 → 发令牌 → 执行」：先校验，避免非法参数白走一遍审批
+        tool.validate(args)?.let { reason ->
+            val text = buildJsonObject {
+                put("code", "invalid_arguments")
+                put("tool", tool.name)
+                put("error", reason)
+                put("note", "参数校验未通过，未签发批准令牌")
+            }.toString()
+            LogBus.warn("参数校验失败：${tool.name} / $reason", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+
         // 高危操作二次确认：第一次只发批准令牌与动作摘要，拿到 confirm 才真执行
         ApprovalPolicy.requiresApproval(tool, args)?.let { action ->
             val fingerprint = ApprovalGate.fingerprint(tool.name, args)
