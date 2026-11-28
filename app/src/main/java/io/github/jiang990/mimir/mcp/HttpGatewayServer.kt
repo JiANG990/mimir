@@ -59,6 +59,15 @@ class HttpGatewayServer(
     @Volatile
     private var watchdogGeneration = 0
 
+    /**
+     * accept 循环代号：每重建一次监听就 +1。
+     *
+     * 旧 accept 线程只能退出、绝不能继续在新 socket 上 accept——否则一次重建会留下
+     * 两个 accept 线程抢同一个 fd，日志出现「刚起来就停止」的假象。
+     */
+    @Volatile
+    private var acceptGeneration = 0
+
     private class HttpRequest(
         val method: String,
         val path: String,
@@ -96,7 +105,8 @@ class HttpGatewayServer(
             // accept 线程必须紧跟 bind 启动：放到后面的跨核对/自检之后，
             // 中间任何一步拖住或抛错，都会变成「端口绑着但没人 accept」——SYN 全丢，
             // 客户端握手超时，状态页却仍显示正常。
-            acceptThread = Thread({ acceptLoop() }, "mimir-http-accept").apply {
+            val acceptGen = ++acceptGeneration
+            acceptThread = Thread({ acceptLoop(acceptGen) }, "mimir-http-accept").apply {
                 isDaemon = true
                 start()
             }
@@ -179,13 +189,18 @@ class HttpGatewayServer(
         val socket = serverSocket
         serverSocket = null
         running = false
+        // 让旧 accept 线程（即便仍存活）再也看不到本轮监听
+        acceptGeneration += 1
         GatewayState.acceptThreadAlive.value = false
         GatewayState.listenStartedElapsedMs.value = -1L
-        acceptThread?.interrupt()
+        // 绝不对「当前线程」调用 interrupt：看门狗自己走重建路径时会把自己打断，
+        // 中断标志残留会让紧接着的 startLocked() 里任何可中断调用抛
+        // InterruptedException——监听刚 bind 成功就被关掉，网关从此永久死掉。
+        interruptUnlessSelf(acceptThread)
         acceptThread = null
-        selfCheckThread?.interrupt()
+        interruptUnlessSelf(selfCheckThread)
         selfCheckThread = null
-        watchdogThread?.interrupt()
+        interruptUnlessSelf(watchdogThread)
         watchdogThread = null
         if (socket != null) {
             // ServerSocket.close() 会唤醒阻塞中的 accept（closeAndSignalBlockedThreads）
@@ -194,6 +209,16 @@ class HttpGatewayServer(
         }
         // 丢弃排队任务并让空闲处理线程退出；正在处理的请求由各自的 socket 超时兜底
         runCatching { connectionPool.purge() }
+    }
+
+    /** 只打断别的线程；当前线程调用时清掉自身中断标志，避免污染后续调用。 */
+    private fun interruptUnlessSelf(thread: Thread?) {
+        if (thread == null) return
+        if (thread === Thread.currentThread()) {
+            Thread.interrupted()
+            return
+        }
+        thread.interrupt()
     }
 
     /** 绑定失败：红色 + 日志 + 抛出，让 GatewayService 不要把状态置成「运行中」。 */
@@ -246,7 +271,8 @@ class HttpGatewayServer(
                 val current = acceptThread
                 if (current == null || !current.isAlive) {
                     LogBus.error("accept 线程已退出，自动重启")
-                    acceptThread = Thread({ acceptLoop() }, "mimir-http-accept").apply {
+                    val gen = ++acceptGeneration
+                    acceptThread = Thread({ acceptLoop(gen) }, "mimir-http-accept").apply {
                         isDaemon = true
                         start()
                     }
@@ -265,6 +291,8 @@ class HttpGatewayServer(
                 LogBus.error("自连接探活失败，第 $probeFails 次（127.0.0.1:$port）")
                 if (probeFails >= 2) {
                     LogBus.error("连续探活失败，重建监听 socket")
+                    // 进重建前清掉自身中断标志，否则 startLocked() 会被自己打断
+                    Thread.interrupted()
                     synchronized(socketLock) {
                         if (!running || generation != watchdogGeneration) return@Thread
                         stopLocked()
@@ -300,17 +328,18 @@ class HttpGatewayServer(
         { r -> Thread(r, "mimir-http-conn").apply { isDaemon = true } },
     )
 
-    private fun acceptLoop() {
-        LogBus.info("accept 循环开始（${Thread.currentThread().name}）")
+    private fun acceptLoop(generation: Int) {
+        LogBus.info("accept 循环开始（${Thread.currentThread().name}，代号 $generation）")
         // 防御性：accept 循环本身绝不能因任何异常退出，否则监听还在但没人 accept，
         // backlog 塞满后客户端表现为「TCP 握手超时」（真机复现过）
-        while (running) {
+        while (running && generation == acceptGeneration) {
             try {
+                if (generation != acceptGeneration) return
                 val server = serverSocket ?: return
                 val accepted = try {
                     server.accept()
                 } catch (t: Throwable) {
-                    if (!running) return
+                    if (!running || generation != acceptGeneration) return
                     // close() 造成的正常中断不算错误
                     val msg = errText(t)
                     if (!msg.contains("Socket closed", ignoreCase = true)) LogBus.warn("accept 失败：$msg")
@@ -332,7 +361,7 @@ class HttpGatewayServer(
                     runCatching { accepted.close() }
                 }
             } catch (t: Throwable) {
-                if (!running) return
+                if (!running || generation != acceptGeneration) return
                 LogBus.error("accept 循环异常（已恢复）：${errText(t)}")
                 runCatching { Thread.sleep(100) }
             }
