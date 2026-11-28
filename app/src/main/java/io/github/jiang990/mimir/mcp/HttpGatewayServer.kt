@@ -57,6 +57,10 @@ class HttpGatewayServer(
     private var selfCheckThread: Thread? = null
     private var watchdogThread: Thread? = null
 
+    /** 看门狗代号：重建监听后旧看门狗自行退出，避免叠出多个看门狗线程。 */
+    @Volatile
+    private var watchdogGeneration = 0
+
     private class HttpRequest(
         val method: String,
         val path: String,
@@ -225,10 +229,13 @@ class HttpGatewayServer(
 
     /** 看门狗：accept 线程若意外退出（线程创建失败/OOM 等），自动重新拉起，避免「监听在但没人 accept」。 */
     private fun startWatchdog() {
+        val generation = ++watchdogGeneration
         watchdogThread = Thread({
-            while (running) {
+            var probeFails = 0
+            var ticks = 0
+            while (running && generation == watchdogGeneration) {
                 runCatching { Thread.sleep(2_000) }
-                if (!running) return@Thread
+                if (!running || generation != watchdogGeneration) return@Thread
                 val current = acceptThread
                 if (current == null || !current.isAlive) {
                     LogBus.error("accept 线程已退出，自动重启")
@@ -236,6 +243,30 @@ class HttpGatewayServer(
                         isDaemon = true
                         start()
                     }
+                    probeFails = 0
+                    continue
+                }
+                // 线程活着不等于在 accept：每 10s 做一次自连接探活，只有真能连通才算健康
+                if (++ticks % 5 != 0) continue
+                if (probeSelf()) {
+                    if (probeFails > 0) LogBus.info("自连接探活已恢复")
+                    probeFails = 0
+                    continue
+                }
+                probeFails += 1
+                GatewayState.httpSelfCheck.value = "自连接探活失败（连续 $probeFails 次）：127.0.0.1:$port 无响应"
+                LogBus.error("自连接探活失败，第 $probeFails 次（127.0.0.1:$port）")
+                if (probeFails >= 2) {
+                    LogBus.error("连续探活失败，重建监听 socket")
+                    synchronized(socketLock) {
+                        if (!running || generation != watchdogGeneration) return@Thread
+                        stopLocked()
+                        runCatching { startLocked() }.onFailure { t ->
+                            GatewayState.httpSelfCheck.value = "重建监听失败：${errText(t)}"
+                            LogBus.error("重建监听失败：${errText(t)}")
+                        }
+                    }
+                    return@Thread
                 }
             }
         }, "mimir-http-watchdog").apply {
@@ -243,6 +274,14 @@ class HttpGatewayServer(
             start()
         }
     }
+
+    /** 自连接探活：能完成 TCP 握手才算「真的在 accept」。 */
+    private fun probeSelf(): Boolean = runCatching {
+        Socket().use {
+            it.connect(InetSocketAddress(InetAddress.getLoopbackAddress(), port), 1_500)
+        }
+        true
+    }.getOrDefault(false)
 
     private fun acceptLoop() {
         // 防御性：accept 循环本身绝不能因任何异常退出，否则监听还在但没人 accept，
@@ -256,6 +295,15 @@ class HttpGatewayServer(
                 } catch (t: Throwable) {
                     if (!running) return
                     val errno = (t as? ErrnoException)?.errno
+                    // 致命错误说明这个 fd 已经没用了，继续转圈只会「线程活着但不 accept」，
+                    // 交给看门狗重建 socket
+                    if (errno == OsConstants.EBADF ||
+                        errno == OsConstants.ENOTSOCK ||
+                        errno == OsConstants.EINVAL
+                    ) {
+                        LogBus.error("accept 遇到致命错误（${errText(t)}），退出循环等看门狗重建")
+                        return
+                    }
                     // 非阻塞监听：没有待处理连接时是正常现象，不是错误
                     // EAGAIN 与 EWOULDBLOCK 在 Linux 同值；OsConstants 没有 EWOULDBLOCK 常量
                     val idle = errno == OsConstants.EAGAIN || errno == OsConstants.EINTR
