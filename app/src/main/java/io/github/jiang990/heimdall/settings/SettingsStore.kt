@@ -6,8 +6,10 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import io.github.jiang990.heimdall.privilege.BackendMode
 import io.github.jiang990.heimdall.tools.ToolPackage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -33,6 +35,8 @@ data class GatewaySettings(
     val enabledPackages: Set<ToolPackage> = setOf(ToolPackage.CORE),
     /** 仅用于 BootReceiver：上次退出时网关是否处于运行中 */
     val lastRunning: Boolean = false,
+    /** 特权后端模式（自动 / 强制 Root / 强制 Shizuku） */
+    val backendMode: BackendMode = BackendMode.AUTO,
 )
 
 class SettingsStore(context: Context) {
@@ -64,6 +68,10 @@ class SettingsStore(context: Context) {
     suspend fun setLastRunning(value: Boolean) =
         dataStore.edit { it[KEY_LAST_RUNNING] = value }
 
+    /** 后端模式；变化由 GatewayService 监听并触发重新探测。 */
+    suspend fun setBackendMode(mode: BackendMode) =
+        dataStore.edit { it[KEY_BACKEND_MODE] = mode.name }
+
     private fun Preferences.toSettings(): GatewaySettings {
         val packages = this[KEY_PACKAGES]
             ?.mapNotNull { name -> runCatching { ToolPackage.valueOf(name) }.getOrNull() }
@@ -77,6 +85,9 @@ class SettingsStore(context: Context) {
             allowLoopback = this[KEY_LOOPBACK] ?: true,
             enabledPackages = packages,
             lastRunning = this[KEY_LAST_RUNNING] ?: false,
+            backendMode = this[KEY_BACKEND_MODE]
+                ?.let { name -> runCatching { BackendMode.valueOf(name) }.getOrNull() }
+                ?: BackendMode.AUTO,
         )
     }
 
@@ -87,5 +98,6 @@ class SettingsStore(context: Context) {
         val KEY_LOOPBACK = booleanPreferencesKey("allow_loopback")
         val KEY_PACKAGES = stringSetPreferencesKey("enabled_packages")
         val KEY_LAST_RUNNING = booleanPreferencesKey("last_running")
+        val KEY_BACKEND_MODE = stringPreferencesKey("backend_mode")
     }
 }

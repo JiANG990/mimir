@@ -123,7 +123,8 @@ class GatewayService : Service() {
         // 先确保令牌可用，再开服务；否则首个请求必然 401
         app.tokenStore.initialize()
 
-        backendManager = BackendManager(this)
+        // UI 与服务共用同一个探测状态（单例），这样「请求授权」按钮在服务运行时也生效
+        backendManager = BackendManager.get(this)
         shellRunner = ShellRunner { backendManager.current.value }
         registry = ToolRegistry(
             appContext = this,
@@ -133,8 +134,8 @@ class GatewayService : Service() {
         )
         mcpServer = McpServer(registry, sessions, BuildConfig.VERSION_NAME)
 
-        val backend = backendManager.detect()
-        GatewayState.backendLabel.value = backend?.level?.label ?: "未知"
+        backendManager.detect(settingsSnapshot.backendMode)
+        GatewayState.backendLabel.value = backendManager.label.value
         GatewayState.backendDetail.value = backendManager.message.value
 
         startHttpServer(settingsSnapshot)
@@ -177,6 +178,23 @@ class GatewayService : Service() {
                 settingsSnapshot = fresh
                 currentWhitelist = IpWhitelist.build(fresh.subnets, fresh.allowLoopback).whitelist
                 if (shuttingDown) return@collect
+                // 后端模式变化：重新探测 → 重启 HTTP（工具目录由 ToolRegistry 动态读取，无需重建）
+                if (previous.backendMode != fresh.backendMode) {
+                    runCatching {
+                        backendManager.detect(fresh.backendMode)
+                        GatewayState.backendLabel.value = backendManager.label.value
+                        GatewayState.backendDetail.value = backendManager.message.value
+                        startHttpServer(fresh)
+                        LogBus.info(
+                            "后端模式切换为 ${fresh.backendMode.label}：" +
+                                "当前后端 ${backendManager.label.value}（${backendManager.message.value}）"
+                        )
+                    }.onFailure { t ->
+                        val message = t.message ?: t.javaClass.simpleName
+                        GatewayState.lastError.value = "切换后端失败：$message"
+                        LogBus.error("切换后端失败：$message")
+                    }
+                }
                 if (previous.bindLan != fresh.bindLan || previous.port != fresh.port) {
                     runCatching { startHttpServer(fresh) }.onFailure { t ->
                         val message = t.message ?: t.javaClass.simpleName
@@ -199,11 +217,11 @@ class GatewayService : Service() {
                 lastToken = current
             }
         }
-        // 后端变化（M1 只在启动时探测一次，通道保留给后续里程碑）
+        // 后端变化：UI 状态与通知跟随（tools/list 由 ToolRegistry 动态读取当前后端）
         scope.launch {
             backendManager.current.collect { backend ->
                 if (backend != null) {
-                    GatewayState.backendLabel.value = backend.level.label
+                    GatewayState.backendLabel.value = backendManager.label.value
                     GatewayState.backendDetail.value = backendManager.message.value
                     updateNotification()
                 }

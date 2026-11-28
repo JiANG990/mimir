@@ -44,6 +44,15 @@
                 android:value="local_lan_mcp_gateway" />
         </service>
 
+        <!-- Shizuku 通信通道：未安装 Shizuku 时该 Provider 不生效，pingBinder 会抛异常按「未安装」处理 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <!-- 仅当上次状态为「运行中」时才尝试恢复（见 BootReceiver） -->
         <receiver
             android:name=".service.BootReceiver"

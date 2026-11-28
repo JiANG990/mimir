@@ -1,5 +1,7 @@
 package io.github.jiang990.heimdall.ui
 
+import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,27 +12,44 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import io.github.jiang990.heimdall.HeimdallApp
+import io.github.jiang990.heimdall.privilege.BackendManager
+import io.github.jiang990.heimdall.privilege.BackendMode
+import io.github.jiang990.heimdall.privilege.RootState
+import io.github.jiang990.heimdall.privilege.ShizukuBackend
+import io.github.jiang990.heimdall.privilege.ShizukuState
 import io.github.jiang990.heimdall.service.GatewayService
+import io.github.jiang990.heimdall.settings.GatewaySettings
 import io.github.jiang990.heimdall.state.GatewayState
+import kotlinx.coroutines.launch
 
 /**
- * 状态页（design.md §8 ①）：大开关 + 四行指标 + 关键警告。
+ * 状态页（design.md §8 ①）：大开关 + 指标 + 特权后端选择。
  * 连接信息卡与「复制 JSON 配置」放在令牌页，M1 不重复呈现。
  */
 @Composable
 fun StatusScreen() {
     val context = LocalContext.current
+    val app = context.applicationContext as HeimdallApp
+    val scope = rememberCoroutineScope()
+
     val running by GatewayState.running.collectAsState()
     val address by GatewayState.listenAddress.collectAsState()
     val backend by GatewayState.backendLabel.collectAsState()
@@ -38,6 +57,13 @@ fun StatusScreen() {
     val sessionCount by GatewayState.sessionCount.collectAsState()
     val callCount by GatewayState.callCount.collectAsState()
     val lastError by GatewayState.lastError.collectAsState()
+
+    // UI 与服务共用同一个 BackendManager，服务未运行时也能主动请求授权
+    val manager = remember { BackendManager.get(context) }
+    val settings by app.settings.settings.collectAsState(initial = GatewaySettings())
+    val rootState by manager.rootState.collectAsState()
+    val shizukuState by manager.shizukuState.collectAsState()
+    val detecting by manager.detecting.collectAsState()
 
     Column(
         modifier = Modifier
@@ -82,6 +108,109 @@ fun StatusScreen() {
             }
         }
 
+        // ---- 特权后端选择 ----
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("特权后端", style = MaterialTheme.typography.titleMedium)
+                HorizontalDivider()
+
+                Text(
+                    text = "后端模式",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BackendMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.backendMode == mode,
+                            onClick = { scope.launch { app.settings.setBackendMode(mode) } },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                }
+
+                HorizontalDivider()
+
+                // Root 档：实时状态 + 主动请求授权（触发 KernelSU 弹窗）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Root", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = rootStateText(rootState),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = statusColor(rootState),
+                        )
+                    }
+                    OutlinedButton(
+                        enabled = !detecting,
+                        onClick = {
+                            scope.launch {
+                                val result = manager.requestRootAuthorization()
+                                if (result == RootState.GRANTED) {
+                                    Toast.makeText(context, "Root 已授权", Toast.LENGTH_SHORT).show()
+                                } else if (result == RootState.PENDING) {
+                                    Toast.makeText(
+                                        context,
+                                        "等待 root 授权，请在弹出的窗口点允许",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (detecting) "探测中…" else "请求授权")
+                    }
+                }
+
+                HorizontalDivider()
+
+                // Shizuku 档：未激活时给跳转入口
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Shizuku", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = shizukuStateText(shizukuState),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = statusColor(shizukuState),
+                        )
+                    }
+                    if (shizukuState != ShizukuState.ACTIVE) {
+                        TextButton(
+                            onClick = {
+                                val intent = context.packageManager
+                                    .getLaunchIntentForPackage(ShizukuBackend.SHIZUKU_PACKAGE)
+                                if (intent == null) {
+                                    Toast.makeText(
+                                        context,
+                                        "未安装 Shizuku，请先从官网或应用商店安装",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                } else {
+                                    try {
+                                        context.startActivity(intent)
+                                    } catch (t: Throwable) {
+                                        Toast.makeText(
+                                            context,
+                                            "无法打开 Shizuku：${t.message ?: t.javaClass.simpleName}",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("去激活")
+                        }
+                    }
+                }
+            }
+        }
+
         lastError?.let { message ->
             Text(
                 text = "最近错误：$message",
@@ -97,9 +226,16 @@ fun StatusScreen() {
                 style = MaterialTheme.typography.bodySmall,
             )
         }
+        if (backend == "待授权") {
+            Text(
+                text = "等待 root 授权，请在弹出的窗口点允许（此状态不是「受限」，授权后会自动升级）。",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (running && backend == "受限") {
             Text(
-                text = "当前为受限档：没有可用的特权工具。请授予 Root，或等待 M5 的 Shizuku 后端。",
+                text = "当前为受限档：没有可用的特权工具。请授予 Root，或安装并激活 Shizuku。",
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -112,6 +248,35 @@ fun StatusScreen() {
             )
         }
     }
+}
+
+/** Root 实时可用性文案。 */
+private fun rootStateText(state: RootState?): String = when (state) {
+    RootState.GRANTED -> "可用（uid 0）"
+    RootState.PENDING -> "未授权：等待 root 授权，请在弹出的窗口点允许"
+    RootState.UNAVAILABLE -> "未安装：未检测到可用的 su"
+    null -> "未探测"
+}
+
+/** Shizuku 实时可用性文案。 */
+private fun shizukuStateText(state: ShizukuState?): String = when (state) {
+    ShizukuState.ACTIVE -> "可用（已激活）"
+    ShizukuState.NOT_ACTIVE -> "未激活：需安装并激活 Shizuku"
+    ShizukuState.NOT_INSTALLED -> "未安装：需安装并激活 Shizuku"
+    null -> "未探测"
+}
+
+@Composable
+private fun statusColor(state: RootState?): Color = when (state) {
+    RootState.GRANTED -> MaterialTheme.colorScheme.primary
+    RootState.PENDING -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+@Composable
+private fun statusColor(state: ShizukuState?): Color = when (state) {
+    ShizukuState.ACTIVE -> MaterialTheme.colorScheme.primary
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
 @Composable

@@ -76,5 +76,9 @@ dependencies {
     // libsu：Root 后端（uid 0）
     implementation("com.github.topjohnwu.libsu:core:5.2.2")
 
+    // Shizuku：Binder 探测（pingBinder）与 uid 2000 后端；provider 负责注册 ShizukuProvider
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
