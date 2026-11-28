@@ -25,30 +25,33 @@ def sc(x, y):
 
 
 def draw_glyph(color):
-    """144 坐标系。彩虹桥 24ec3c5 的结论：24dp 只留「粗弧 + 核心块」。
+    """144 坐标系。一把竖立的剑，取自 App 图标里的那把。
 
-    复用手游图标里最有辨识度的那一个特征——两侧上挑的角 + 圆头盔，
-    其余（肩甲、护手、剑格的碎细节）全部砍掉，否则缩到 24dp 就是一团白。
+    彩虹桥的教训是「24dp 只留粗弧 + 核心块」，剑天生就符合：没有细节，
+    只有一条主轴和一根横挡，任何尺寸都不会糊。剑尖朝上（方向感明确），
+    剑身做宽到 14，缩到 72px 仍有 7px，不会断线。
     """
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    # 双角：从盔侧向上外张，根部与穹顶重叠，保证不悬空
+    # 剑尖：三角收锋，顶部略钝一点，避免缩小时被削平
     d.polygon([sc(x, y) for x, y in [
-        (52, 96), (40, 52), (30, 34), (44, 20), (58, 40), (58, 86),
-    ]], fill=color)
-    d.polygon([sc(x, y) for x, y in [
-        (92, 96), (104, 52), (114, 34), (100, 20), (86, 40), (86, 86),
+        (66, 34), (72, 12), (78, 34),
     ]], fill=color)
 
-    # 头盔穹顶 + 面甲，下沿收成尖，整体是一个粗壮的 V
-    d.pieslice([x * SS for x in (44, 44, 100, 104)], 180, 360, fill=color)
-    d.rectangle([x * SS for x in (52, 72, 92, 100)], fill=color)
-    d.polygon([sc(x, y) for x, y in [(52, 96), (72, 118), (92, 96)]], fill=color)
+    # 剑身
+    d.rectangle([x * SS for x in (66, 30, 84, 96)], fill=color)
 
-    # 面甲开口：两条竖缝，抠出「目视前方」的感觉（透明，不是画黑）
-    for x0, x1 in ((62, 70), (74, 82)):
-        d.rectangle([x0 * SS, 74 * SS, x1 * SS, 94 * SS], fill=(0, 0, 0, 0))
+    # 剑格：横档，略向上翘
+    d.polygon([sc(x, y) for x, y in [
+        (36, 104), (40, 94), (108, 94), (112, 104), (108, 110), (40, 110),
+    ]], fill=color)
+
+    # 剑柄
+    d.rectangle([x * SS for x in (67, 110, 85, 128)], fill=color)
+
+    # 剑首
+    d.ellipse([x * SS for x in (64, 126, 88, 144)], fill=color)
     return img
 
 
