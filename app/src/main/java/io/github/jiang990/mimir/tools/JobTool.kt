@@ -29,6 +29,11 @@ object JobTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.JOB)
 
+    override fun mutating(args: JsonObject): Boolean {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        return op == "start" || op == "kill"
+    }
+
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（start|status|list|kill）"

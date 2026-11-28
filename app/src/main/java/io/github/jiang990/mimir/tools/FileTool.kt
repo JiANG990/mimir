@@ -32,6 +32,11 @@ object FileTool : MimirTool {
 
     private const val MAX_READ_BYTES = 64 * 1024
 
+    override fun mutating(args: JsonObject): Boolean {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        return op == "write" || op == "delete"
+    }
+
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（read|write|list|stat|delete）"

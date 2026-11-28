@@ -27,6 +27,9 @@ object SettingsTool : MimirTool {
 
     private val NAMESPACES = setOf("system", "secure", "global")
 
+    override fun mutating(args: JsonObject): Boolean =
+        args.stringOrNull("op")?.trim()?.lowercase() == "put"
+
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（get|put）"

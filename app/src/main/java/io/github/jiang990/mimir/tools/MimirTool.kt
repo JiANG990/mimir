@@ -72,6 +72,13 @@ interface MimirTool {
      */
     fun validate(args: JsonObject): String? = null
 
+    /**
+     * 本次调用是否会改变设备状态。工具级的 [readOnly] 只能说明「最坏情况」，
+     * 像 `file`（read/write 混在一个工具里）必须按 op 判断，
+     * 否则只读的 `file stat` 会被当成写操作、而 `file write` 反而拿不到撤销信息。
+     */
+    fun mutating(args: JsonObject): Boolean = !readOnly
+
     /** 占位工具的统一 schema；实现时覆盖。 */
     fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")

@@ -163,11 +163,12 @@ class ToolRegistry(
                     put("tool", tool.name)
                     put("action", action)
                     if (preview != null) put("preview", preview)
-                    put(
-                        "reversible",
-                        preview?.get("reversible")?.toString()?.toBooleanStrictOrNull()
-                            ?: (tool.name in setOf("file", "settings")),
-                    )
+                    if (tool.mutating(args)) {
+                        put(
+                            "reversible",
+                            preview?.get("reversible")?.toString()?.toBooleanStrictOrNull() ?: true,
+                        )
+                    }
                     put("arguments", args.toString())
                     put("approval_token", token)
                     put("expires_in_ms", 300_000)
@@ -206,7 +207,7 @@ class ToolRegistry(
         val toolCtx = ToolContext(appContext, backend, shellRunner)
         // 事务性：执行前落快照。拿不到快照也要让调用方知道「这一步没有退路」。
         // 只读工具没有副作用，既不需要快照，也不该在响应里塞 reversible 字段
-        val snapshot = if (tool.readOnly) {
+        val snapshot = if (!tool.mutating(args)) {
             UndoStore.Snapshot(null, true, "只读操作，无副作用")
         } else {
             UndoStore.snapshot(toolCtx, tool, args)
