@@ -19,6 +19,10 @@ class HeimdallApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 最先设置：让 JVM/NIO 在建任何 socket 之前就看到该属性（Ktor、libsu 之后才初始化）。
+        // 注意：Android libcore 的 PlainSocketImpl 硬编码 AF_INET6，此属性不保证改变 socket 族，
+        // 保留它是为了排除「JDK 层 IPv4 偏好」这一变量，并在 LogBus 里确认实际监听表。
+        System.setProperty("java.net.preferIPv4Stack", "true")
         instance = this
 
         settings = SettingsStore(this)

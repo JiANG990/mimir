@@ -58,6 +58,7 @@ fun StatusScreen() {
     val callCount by GatewayState.callCount.collectAsState()
     val lastError by GatewayState.lastError.collectAsState()
     val httpSelfCheck by GatewayState.httpSelfCheck.collectAsState()
+    val httpBindInfo by GatewayState.httpBindInfo.collectAsState()
 
     // UI 与服务共用同一个 BackendManager，服务未运行时也能主动请求授权
     val manager = remember { BackendManager.get(context) }
@@ -104,6 +105,7 @@ fun StatusScreen() {
                 HorizontalDivider()
                 MetricRow("监听地址", address ?: "未运行")
                 MetricRow("当前后端", if (backendDetail.isBlank()) backend else "$backend（$backendDetail）")
+                MetricRow("实际监听", httpBindInfo ?: "未运行")
                 MetricRow("已连接会话", sessionCount.toString())
                 MetricRow("本次调用", callCount.toString())
             }

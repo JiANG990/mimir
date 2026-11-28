@@ -27,10 +27,14 @@ object GatewayState {
     /** HTTP 监听自检失败原因；null = 正常。监听成功但客户端连不上时在状态页显示红字。 */
     val httpSelfCheck = MutableStateFlow<String?>(null)
 
+    /** 实际监听信息（connector + 内核监听表），用于确认到底绑成了 IPv4 还是 v4-mapped。 */
+    val httpBindInfo = MutableStateFlow<String?>(null)
+
     fun reset() {
         running.value = false
         listenAddress.value = null
         sessionCount.value = 0
         httpSelfCheck.value = null
+        httpBindInfo.value = null
     }
 }

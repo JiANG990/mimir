@@ -23,6 +23,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.runBlocking
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -118,7 +119,7 @@ class HttpGatewayServer(
             val address = InetAddress.getByName(bindHost)
             ServerSocket(port, 8, address).use { /* 只验证能否绑定，立即释放 */ }
         } catch (t: Throwable) {
-            val message = "端口 $port 预检失败（可能被其它进程占用或无权限）：" +
+            val message = "【绑定失败】端口 $port 预检失败（可能被其它进程占用或无权限）：" +
                 "${t.message ?: t.javaClass.simpleName}"
             GatewayState.httpSelfCheck.value = message
             LogBus.error(message)
@@ -129,11 +130,45 @@ class HttpGatewayServer(
     private fun familyOf(bindHost: String): String =
         if (bindHost.contains(':')) "IPv6" else "IPv4"
 
+    /** 从内核监听表读实际绑定：/proc/net/tcp 是 IPv4，/proc/net/tcp6 是 IPv6（含 v4-mapped）。 */
+    private fun detectListenerFamily(port: Int): String? {
+        val portHex = String.format("%04X", port)
+        fun scan(path: String): String? = runCatching {
+            java.io.File(path).readLines().drop(1).firstOrNull { line ->
+                val parts = line.trim().split(Regex("\\s+"))
+                parts.size > 3 && parts[1].endsWith(":$portHex") && parts[3] == "0A"
+            }?.let { line ->
+                val local = line.trim().split(Regex("\\s+"))[1]
+                "$path=$local"
+            }
+        }.getOrNull()
+        val v4 = scan("/proc/net/tcp")
+        val v6 = scan("/proc/net/tcp6")
+        return when {
+            v4 != null && v6 != null -> "$v4, $v6"
+            v4 != null -> v4
+            v6 != null -> v6
+            else -> null
+        }
+    }
+
     /** 启动后自检：本进程连一次 127.0.0.1:port/health，失败则红字提示而不是静默成功。 */
     private fun runSelfCheck(server: EmbeddedServer<*, *>, bindHost: String) {
         Thread({
+            // 先落一次「实际监听」诊断：connector 配置 + 内核监听表（IPv4 / v4-mapped 一眼可见）
+            runCatching {
+                Thread.sleep(200)
+                val connectors = runBlocking { server.engine.resolvedConnectors() }
+                    .joinToString { it.toString() }
+                val family = detectListenerFamily(port) ?: "未在监听表中找到 $port"
+                val info = "connector=$connectors；内核监听表：$family（期望 127.0.0.1:$port）"
+                GatewayState.httpBindInfo.value = info
+                LogBus.info("HTTP 实际监听：$info")
+            }
+
             val deadline = SystemClock.elapsedRealtime() + 8_000
             var lastError = "尚未建立连接"
+            var lastStage = "自检连接失败"
             while (SystemClock.elapsedRealtime() < deadline) {
                 if (engine !== server) return@Thread // 已被停止或替换
                 val result = runCatching { selfCheckOnce() }
@@ -153,16 +188,20 @@ class HttpGatewayServer(
                             return@Thread
                         }
 
-                        else -> lastError = "HTTP $status"
+                        else -> {
+                            lastStage = "自检 HTTP 异常"
+                            lastError = "HTTP $status"
+                        }
                     }
                 } else {
+                    lastStage = "自检连接失败"
                     lastError = result.exceptionOrNull()?.let { t ->
                         t.message ?: t.javaClass.simpleName
                     } ?: "未知错误"
                 }
                 Thread.sleep(250)
             }
-            val message = "监听已建立（ss 显示 LISTEN）但自连接 127.0.0.1:$port/health 失败：$lastError；" +
+            val message = "【$lastStage】监听已建立但自连接 127.0.0.1:$port/health 失败：$lastError；" +
                 "请检查系统防火墙 / 应用后台限制"
             GatewayState.httpSelfCheck.value = message
             LogBus.error(message)
