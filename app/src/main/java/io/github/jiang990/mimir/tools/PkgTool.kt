@@ -41,9 +41,6 @@ object PkgTool : MimirTool {
 
     override val destructive: Boolean = true
 
-    /** 包名白名单：避免参数拼进 shell 时被注入。 */
-    private val PACKAGE_PATTERN = Regex("^[A-Za-z0-9_][A-Za-z0-9_.]*$")
-
     /** 允许 `clear=true` 的 op；其它 op 带 clear 直接报错，不静默忽略。 */
     private val CLEAR_ALLOWED_OPS = setOf("uninstall", "stop", "disable")
 
@@ -55,6 +52,14 @@ object PkgTool : MimirTool {
         if (op == null) return "缺少参数 op（install|uninstall|stop|disable|enable）"
         if (op !in setOf("install", "uninstall", "stop", "disable", "enable")) {
             return "op 非法：$op（可选 install|uninstall|stop|disable|enable）"
+        }
+        // 包名会进审批 action 与 shell 命令，所有 op 的 package 都先过统一字符集校验：
+        // 分号、$、反引号、换行、斜杠、../ 之类的注入载荷在这里就被拒绝，
+        // 而不是带着它们签发批准令牌。install 允许不带 package（用 apk_path / url），
+        // 但一旦提供也必须合法。
+        val pkgName = args.stringOrNull("package")?.trim()
+        if (!pkgName.isNullOrEmpty()) {
+            PackageNames.validate(pkgName)?.let { return "invalid_arguments: $it" }
         }
         when (op) {
             "install" -> {
@@ -68,7 +73,7 @@ object PkgTool : MimirTool {
                 }
             }
             else -> {
-                if (args.stringOrNull("package").isNullOrBlank()) return "op=$op 需要参数 package"
+                if (pkgName.isNullOrBlank()) return "op=$op 需要参数 package"
             }
         }
         return null
@@ -306,7 +311,7 @@ object PkgTool : MimirTool {
             !result.stderr.contains("Error") && !result.stderr.contains("Exception")
 
     private fun isValidPackage(value: String): Boolean =
-        value.isNotEmpty() && PACKAGE_PATTERN.matches(value)
+        value.isNotEmpty() && PackageNames.validate(value) == null
 
     private fun quote(value: String): String =
         "'" + value.replace("'", "'\\''") + "'"

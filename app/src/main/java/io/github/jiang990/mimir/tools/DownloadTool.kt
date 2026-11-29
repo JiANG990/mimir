@@ -98,6 +98,14 @@ object DownloadTool : MimirTool {
         return PathPolicy.checkWritable(path, args.booleanOrNull("force") == true, "写入")
     }
 
+    /** 只在给了 force=true 且 path 确实受保护时返回该路径。 */
+    override fun forcedPath(args: JsonObject): String? {
+        if (args.booleanOrNull("force") != true) return null
+        val path = args.stringOrNull("path")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val decision = PathPolicy.decide(path, force = true, verb = "写入")
+        return (decision as? PathPolicy.PathDecision.Forced)?.path
+    }
+
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val urlText = args.stringOrNull("url")?.trim()
         if (urlText.isNullOrBlank()) return@withContext ToolResult.error("缺少参数 url")

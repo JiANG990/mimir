@@ -193,6 +193,63 @@ object ForwardTool : MimirTool {
         put("required", buildJsonArray { add(JsonPrimitive("op")) })
     }
 
+    /**
+     * 审批卡片的结构化 preview：只读参数与进程内转发表，不执行任何命令、不改设备状态。
+     *
+     * 以前 `forward` 的 preview 是 null，审阅者只看到一句「建立端口转发」就点确认，
+     * 看不到会监听在哪个地址、是否对局域网开放。这里把 `add` / `remove` 的关键字段摊开：
+     * `add` 回显 bind 与 allow_lan（allow_lan=false 时 bind 固定为 127.0.0.1）；
+     * `remove` 从登记表回显将被删除的那条转发的目标与 pid。
+     *
+     * 接入点在 UndoStore.preview 的 `when (tool.name)` 里加一条
+     * `"forward" -> ForwardTool.preview(args)`；工具侧不依赖 Context，可直接调用。
+     */
+    fun preview(args: JsonObject): JsonObject? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase() ?: return null
+        val localPort = args.stringOrNull("local")?.let { parsePort(it) }
+        return when (op) {
+            "add" -> {
+                if (localPort == null) return null
+                val remoteSpec = args.stringOrNull("remote") ?: return null
+                val body = remoteSpec.removePrefix("tcp:")
+                val colon = body.lastIndexOf(':')
+                if (colon <= 0 || colon == body.lastIndex) return null
+                val host = body.substring(0, colon).trim().trim('[', ']')
+                val remotePort = parsePort(body.substring(colon + 1)) ?: return null
+                val allowLan = args.booleanOrNull("allow_lan") ?: false
+                buildJsonObject {
+                    put("operation", "新增端口转发")
+                    put("local", localPort.toString())
+                    put("remote", "$host:$remotePort")
+                    put("bind", if (allowLan) "0.0.0.0" else "127.0.0.1")
+                    put("allow_lan", allowLan)
+                    if (allowLan) {
+                        put("warning", "监听 0.0.0.0：同网段设备都能访问该端口")
+                    }
+                }
+            }
+
+            "remove" -> {
+                if (localPort == null) return null
+                val entry = forwards[localPort]
+                buildJsonObject {
+                    put("operation", "删除端口转发")
+                    put("local", localPort.toString())
+                    if (entry != null) {
+                        put("remote", "${entry.remoteHost}:${entry.remotePort}")
+                        put("bind", entry.bindAddress)
+                        put("allow_lan", entry.bindAddress == "0.0.0.0")
+                        if (entry.pid != null) put("pid", entry.pid) else put("pid", JsonNull)
+                    } else {
+                        put("registered", false)
+                    }
+                }
+            }
+
+            else -> null
+        }
+    }
+
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（list|add|remove）")

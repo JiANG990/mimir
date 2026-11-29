@@ -141,6 +141,17 @@ object FileTool : MimirTool {
 
 
 
+    /** 只在「write/delete + force=true」且路径确实受保护时返回该路径。 */
+    override fun forcedPath(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+        if (op != "write" && op != "delete") return null
+        if (args.booleanOrNull("force") != true) return null
+        val path = args.stringOrNull("path")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val verb = if (op == "write") "写入" else "删除"
+        val decision = PathPolicy.decide(path, force = true, verb = verb)
+        return (decision as? PathPolicy.PathDecision.Forced)?.path
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
@@ -409,11 +420,40 @@ object FileTool : MimirTool {
             return protectedPathError(path, normalized, identity)
         }
         val st = ctx.shell.run("stat -c '%F' ${quote(path)} 2>&1", 8_000)
-        if (st.exitCode != 0 || st.stdout.isBlank()) return failure("delete", path, st, identity)
+        if (st.exitCode != 0 || st.stdout.isBlank()) {
+            // `rm -f` 对不存在的路径是静默成功：以前先 stat 再 rm，stat 失败也必须
+            // 明确区分「本来就没有」和「没权限看」，不能都用一句泛化错误糊过去。
+            val msg = st.stdout + " " + st.stderr
+            if (msg.contains("No such file", true) || msg.contains("not exist", true)) {
+                return ToolResult.error(
+                    buildJsonObject {
+                        put("code", "delete_noop")
+                        put("path", path)
+                        put("deleted", false)
+                        put("identity", identity)
+                        put("note", "路径不存在，未做任何变更（没有签发过令牌，也没有调用 rm）")
+                    }.toString(),
+                )
+            }
+            return failure("delete", path, st, identity)
+        }
         val isDir = st.stdout.contains("directory")
         val cmd = if (isDir) "rmdir ${quote(path)} 2>&1" else "rm -f ${quote(path)} 2>&1"
         val r = ctx.shell.run(cmd, 20_000)
         if (r.exitCode != 0 || r.stderr.isNotBlank()) return failure("delete", path, r, identity)
+        // rm -f 的退出码永远可信不了：删完再 stat 一次，还在就不能报 deleted:true
+        val after = ctx.shell.run("stat -c '%F' ${quote(path)} 2>&1", 8_000)
+        if (after.exitCode == 0 && after.stdout.isNotBlank()) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "delete_incomplete")
+                    put("path", path)
+                    put("deleted", false)
+                    put("identity", identity)
+                    put("note", "rm 返回成功但路径仍然存在，可能是权限或挂载只读")
+                }.toString(),
+            )
+        }
         return ToolResult.ok(
             buildJsonObject {
                 put("path", path)

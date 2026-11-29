@@ -102,24 +102,62 @@ internal object PathPolicy {
         }
 
     /**
-     * 写入/删除前的统一判定。
+     * 路径判定三态：放行 / 受阻 / 强制放行。
+     *
+     * 把「受保护」与「已用 force 穿透」分开表达，审批层才能把「带 force 写系统路径」
+     * 标成需要人审的高危操作，而不是和普通写入混在一起。
+     */
+    sealed class PathDecision {
+        /** 不在保护范围内，直接放行。 */
+        object Allow : PathDecision()
+
+        /** 受保护（或畸形路径）被拒绝；[forceable] 表示调用方是否还能用 force 穿透。 */
+        data class Protected(val path: String, val forceable: Boolean, val reason: String) : PathDecision()
+
+        /** 受保护，但调用方显式给了 force，放行并保留原始拒绝原因供审计。 */
+        data class Forced(val path: String, val originalReason: String) : PathDecision()
+    }
+
+    /**
+     * 统一判定入口：调用方据此决定放行、拒绝，或把「强制穿透」标记给审批层。
      *
      * @param rawPath 调用方传入的原始路径（用于报错时展示）
      * @param force 调用方是否显式要求强制执行
-     * @param verb 报错文案里的动作词，如「删除」「写入」
-     * @return null = 允许；否则是带结构化错误码前缀的文案
+     * @param verb 文案里的动作词，如「删除」「写入」
      */
-    fun checkWritable(rawPath: String, force: Boolean, verb: String): String? {
+    fun decide(rawPath: String, force: Boolean, verb: String): PathDecision {
         val normalized = normalize(rawPath)
         // 反斜杠不是 Android 路径分隔符。若规范化后连已知挂载根都不匹配，说明这是畸形路径：
-        // 这种路径 app 无法 stat，跳过判定直接执行会给出自相矛盾的结果，因此直接拒绝。
+        // 这种路径 app 无法 stat，跳过判定直接执行会给出自相矛盾的结果，force 也不放行。
         if (normalized.contains('\\') && !hasKnownMountRoot(normalized)) {
-            return "invalid_arguments: 路径不属于任何已知挂载点，疑似非法路径：$rawPath"
+            return PathDecision.Protected(
+                path = normalized,
+                forceable = false,
+                reason = "路径不属于任何已知挂载点，疑似非法路径：$rawPath",
+            )
         }
-        if (isProtected(normalized) && !force) {
-            return "protected_path: 拒绝${verb}系统关键路径 $normalized；" +
-                "该路径属于受保护范围（判定发生在签发批准令牌之前），确实要${verb}请显式传 force:true"
+        if (!isProtected(normalized)) return PathDecision.Allow
+        val reason = "系统关键路径 $normalized 受保护，拒绝${verb}；确实要${verb}请显式传 force:true"
+        return if (force) {
+            PathDecision.Forced(path = normalized, originalReason = reason)
+        } else {
+            PathDecision.Protected(path = normalized, forceable = true, reason = reason)
         }
-        return null
     }
+
+    /**
+     * 写入/删除前的统一判定（[decide] 的薄封装，保留原有文案与调用方）。
+     *
+     * @return null = 允许；否则是带结构化错误码前缀的文案
+     */
+    fun checkWritable(rawPath: String, force: Boolean, verb: String): String? =
+        when (val decision = decide(rawPath, force, verb)) {
+            is PathDecision.Allow, is PathDecision.Forced -> null
+            is PathDecision.Protected -> if (decision.forceable) {
+                "protected_path: 拒绝${verb}系统关键路径 ${decision.path}；" +
+                    "该路径属于受保护范围（判定发生在签发批准令牌之前），确实要${verb}请显式传 force:true"
+            } else {
+                "invalid_arguments: ${decision.reason}"
+            }
+        }
 }

@@ -58,7 +58,21 @@ object ApprovalPolicy {
             "clipboard_get" -> null
             "undo" -> if (op == "apply") "还原一次破坏性操作（会写设备状态）" else null
             "clipboard_set" -> "覆盖剪贴板内容"
-            "download" -> null
+            "download" -> {
+                // download 默认不审批；但 path 落在受保护范围且调用方显式 force 时，
+                // 这是一次「强制穿透」，必须让人看一眼，不能和普通下载混在一起。
+                val path = args.stringOrNull("path")?.trim().orEmpty()
+                if (path.isEmpty()) {
+                    null
+                } else {
+                    val decision = PathPolicy.decide(path, args.booleanOrNull("force") == true, "写入")
+                    if (decision is PathPolicy.PathDecision.Forced) {
+                        "写入受保护路径 ${decision.path}（强制放行）"
+                    } else {
+                        null
+                    }
+                }
+            }
             "update" -> if (op == "install") "安装更新并重启应用（可能覆盖当前版本）" else null
             "screen" -> null
             "forward" -> if (op == "list" || op == null) null else {

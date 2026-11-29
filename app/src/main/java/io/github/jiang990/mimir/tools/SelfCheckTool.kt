@@ -393,6 +393,75 @@ object SelfCheckTool : MimirTool {
             })
         }
 
+        // ---- 审批层元断言 ----
+        // 卡片上的哈希必须真的被令牌绑定；大块内容不得整段回显；force 必须在
+        // 每个声明了 force 的写入入口上都被识别出来。三条都从目录/策略表枚举，
+        // 不点名工具，新工具接进来自动被覆盖。
+        results.add(assertCase("approval:bound_to:file_write") {
+            val args = buildJsonObject {
+                put("op", "write")
+                put("path", "/data/local/tmp/selfcheck_bind.bin")
+                put("data_b64", "aGk=")
+            }
+            val target = ApprovalBinding.objectTarget("file", args)
+                ?: return@assertCase "ApprovalBinding 没有为 file write 生成对象摘要"
+            val bound = ApprovalBinding.boundTo(args, target, null, emptyList())
+            val digest = bound["target_digest"]
+            when {
+                digest == null || digest is kotlinx.serialization.json.JsonNull ->
+                    "bound_to.target_digest 对 file write 仍为 null（令牌绑定的对象不可核对）"
+                !bound["covered_fields"].toString().contains("target.path") ->
+                    "bound_to.covered_fields 没有列出 target.path"
+                else -> null
+            }
+        })
+
+        results.add(assertCase("approval:echo:digest_only") {
+            val args = buildJsonObject {
+                put("op", "write")
+                put("path", "/data/local/tmp/selfcheck_echo.bin")
+                put("data_b64", "A".repeat(200_000))
+            }
+            val mirror = ApprovalBinding.sanitized(args)
+            val size = mirror.toString().toByteArray().size
+            when {
+                mirror.containsKey("data_b64") -> "审批回显里仍带完整 data_b64"
+                !mirror.containsKey("data_len") || !mirror.containsKey("data_sha256") ->
+                    "审批回显缺少 data_len/data_sha256"
+                size > 4096 -> "审批回显镜像仍有 $size 字节（应 <= 4096）"
+                ApprovalBinding.MAX_RESPONSE_BYTES != 256 * 1024 ->
+                    "响应体上限不是 256KiB：${ApprovalBinding.MAX_RESPONSE_BYTES}"
+                else -> null
+            }
+        })
+
+        results.add(assertCase("approval:force:coverage") {
+            val missing = mutableListOf<String>()
+            var checked = 0
+            writeEntries.forEach { (toolName, ops) ->
+                val tool = tools.firstOrNull { it.name == toolName } ?: return@forEach
+                val props = tool.inputSchema()["properties"] as? JsonObject ?: return@forEach
+                if (!props.containsKey("force")) return@forEach
+                ops.forEach { op ->
+                    val probe = buildPathProbeArgs(tool, op, "/data/adb/x") ?: return@forEach
+                    val args = buildJsonObject {
+                        probe.forEach { (k, v) -> put(k, v) }
+                        put("force", true)
+                    }
+                    checked++
+                    if (tool.forcedPath(args).isNullOrBlank()) {
+                        missing.add(if (op == "*") toolName else "$toolName.$op")
+                    }
+                }
+            }
+            when {
+                missing.isNotEmpty() ->
+                    "以下写入入口声明了 force，但 forcedPath() 没有识别出强制放行：$missing"
+                checked == 0 -> "没有任何写入入口声明 force 参数（强制语义无法审计）"
+                else -> null
+            }
+        })
+
         results.add(assertCase("content:file:write:bad_base64") {
             val reason = FileTool.validate(
                 buildJsonObject {

@@ -274,6 +274,7 @@ object UndoStore {
                     put("reversible", false)
                     put("rollback_limitation", "不备份剪贴板原文，覆盖后无法还原")
                 }
+                "forward" -> ForwardTool.preview(args)
                 "download" -> {
                     val urlText = args.stringOrNull("url").orEmpty()
                     val host = try {

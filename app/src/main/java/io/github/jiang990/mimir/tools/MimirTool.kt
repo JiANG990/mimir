@@ -104,6 +104,14 @@ interface MimirTool {
     fun validate(args: JsonObject): String? = rejectUnknownArguments(args)
 
     /**
+     * 本次调用是否在显式 `force` 下穿透了路径保护。
+     *
+     * 返回被强制放行的原始路径；没有强制放行返回 null。审批层据此在动作摘要里标
+     * `forced:true` 并改写 action，让审阅者看出这不是普通写入。
+     */
+    fun forcedPath(args: JsonObject): String? = null
+
+    /**
      * 未声明参数的兜底拒绝。
      *
      * 网关层（ToolRegistry）在 validate 之前已按 schema 白名单拒绝一次，这里再兜一次是为了

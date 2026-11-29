@@ -228,7 +228,15 @@ class ToolRegistry(
         }
 
         // 高危操作二次确认：第一次只发批准令牌与动作摘要，拿到 confirm 才真执行
-        ApprovalPolicy.requiresApproval(tool, args)?.let { action ->
+        ApprovalPolicy.requiresApproval(tool, args)?.let { requestedAction ->
+            // 强制放行必须出现在卡片上：同一组参数在「常规策略拒绝」与「用户显式 force」
+            // 两种语境下含义完全不同，卡片不区分就等于骗批准。
+            val forcedTarget = tool.forcedPath(args)
+            val action = if (forcedTarget != null) {
+                "强制放行受保护路径 $forcedTarget（常规策略已拒绝，本次为显式覆盖）"
+            } else {
+                requestedAction
+            }
             val approvalCtx = ToolContext(appContext, backend, shellRunner)
             // 审批必须绑定「被操作对象」：只摘要参数时，同一组参数在对象被替换后依然通过。
             // 目前只有 update install 有实体对象（缓存里的 APK），其余工具返回 null。
@@ -237,6 +245,8 @@ class ToolRegistry(
             } else {
                 null
             }
+            // file write/delete 也有实体对象：路径 + 当前存在性 + 大小
+            val objectTarget = ApprovalBinding.objectTarget(tool.name, args)
             val fingerprint = ApprovalGate.fingerprint(tool.name, args, artifact?.first.orEmpty())
             val confirm = args.stringOrNull("confirm")
             if (confirm.isNullOrBlank()) {
@@ -254,21 +264,23 @@ class ToolRegistry(
                     if (preview != null) put("preview", preview)
                     // 让审阅者看到「将安装哪个文件」：路径、大小、内容哈希、签名证书指纹
                     if (artifact != null) put("target", artifact.second)
+                    if (objectTarget != null) put("target", objectTarget.json)
+                    if (forcedTarget != null) put("forced", JsonPrimitive(true))
                     // 摘要覆盖了哪些内容必须可见：否则「卡片上有哈希」与「令牌绑定了哈希」
                     // 从外部无法区分，审阅者核对卡片就失去意义
-                    putJsonObject("bound_to") {
-                        put("arguments", args.toString())
-                        put("target_digest", if (artifact != null) JsonPrimitive(artifact.first) else JsonNull)
-                        putJsonArray("covered_fields") {
-                            add(JsonPrimitive("arguments"))
-                            if (artifact != null) {
-                                add(JsonPrimitive("target.path"))
-                                add(JsonPrimitive("target.size_bytes"))
-                                add(JsonPrimitive("target.sha256"))
-                                add(JsonPrimitive("target.signer_sha256"))
-                            }
-                        }
-                    }
+                    put(
+                        "bound_to",
+                        ApprovalBinding.boundTo(
+                            args = args,
+                            target = objectTarget,
+                            extraDigest = artifact?.first,
+                            extraCovered = if (artifact != null) {
+                                listOf("target.path", "target.size_bytes", "target.sha256", "target.signer_sha256")
+                            } else {
+                                emptyList()
+                            },
+                        ),
+                    )
                     if (tool.mutating(args)) {
                         put(
                             "reversible",
@@ -276,7 +288,9 @@ class ToolRegistry(
                             preview?.get("reversible")?.toString()?.toBooleanStrictOrNull() ?: false,
                         )
                     }
-                    put("arguments", args.toString())
+                    // 回显是镜像：大块内容只给长度和哈希，令牌仍按原始参数计算
+                    put("arguments", ApprovalBinding.sanitized(args))
+                    put("arguments_full_size", JsonPrimitive(args.toString().toByteArray().size))
                     put("approval_token", token)
                     put("expires_in_ms", 300_000)
                     put(
@@ -301,6 +315,21 @@ class ToolRegistry(
                     )
                 }
             }
+            if (objectTarget != null) {
+                val now = ApprovalBinding.objectTarget(tool.name, args)
+                if (now == null || now.digest != objectTarget.digest) {
+                    return ToolResult.error(
+                        buildJsonObject {
+                            put("code", "target_changed")
+                            put("tool", tool.name)
+                            put("error", "被操作对象在审批之后发生了变化（存在性或大小已不同），本次批准作废")
+                            put("expected_digest", objectTarget.digest)
+                            put("actual_digest", now?.digest ?: "unknown")
+                            put("note", "令牌未消耗；重新调用会基于当前对象状态签发新令牌")
+                        }.toString(),
+                    )
+                }
+            }
             ApprovalGate.consume(confirm, tool.name, fingerprint)?.let { reason ->
                 // 令牌无效时不要只回一句错误：直接把重新签发的 approval_required 一起返回，
                 // 调用方照着 next_step 再调一次即可，不必自己理解牌局长什么样。
@@ -309,7 +338,7 @@ class ToolRegistry(
                     put("code", "approval_required")
                     put("tool", tool.name)
                     put("action", action)
-                    put("arguments", args.toString())
+                    put("arguments", ApprovalBinding.sanitized(args))
                     put("approval_token", retryToken)
                     put("expires_in_ms", 300_000)
                     put("reissued", true)
@@ -346,7 +375,7 @@ class ToolRegistry(
         }
         // 失败的操作没有产生任何变更，撤销点必须丢弃，否则 undo list 会被空壳污染
         if (raw.isError) UndoStore.discard(toolCtx, snapshot)
-        val result = decorate(raw, snapshot, failed = raw.isError)
+        val result = capResponse(decorate(raw, snapshot, failed = raw.isError))
         val elapsedMs = SystemClock.elapsedRealtime() - startedAt
 
         LogBus.add(
@@ -361,6 +390,30 @@ class ToolRegistry(
             )
         )
         return result
+    }
+
+    /**
+     * 响应体上限：超过 [ApprovalBinding.MAX_RESPONSE_BYTES] 的结果整段落盘，
+     * 正文换成「有多大、去哪读」。以前超大响应会直接把 MCP 连接拖垮，
+     * 或让审批卡片大到无法审阅。
+     */
+    private fun capResponse(result: ToolResult): ToolResult {
+        val bytes = result.text.toByteArray()
+        if (bytes.size <= ApprovalBinding.MAX_RESPONSE_BYTES) return result
+        val sha = ApprovalBinding.sha256Hex(bytes)
+        val out = java.io.File(appContext.cacheDir, "responses").apply { mkdirs() }
+        val file = java.io.File(out, "resp-" + sha.take(16) + ".txt")
+        val written = runCatching { file.writeBytes(bytes); true }.getOrDefault(false)
+        val payload = buildJsonObject {
+            put("code", "response_truncated")
+            put("bytes", bytes.size)
+            put("limit_bytes", ApprovalBinding.MAX_RESPONSE_BYTES)
+            put("sha256", sha)
+            put("is_error", result.isError)
+            put("full_output_path", if (written) JsonPrimitive(file.absolutePath) else JsonNull)
+            put("note", "响应体超过上限，正文未内联；读取 full_output_path 获取完整内容（本机 app 私有目录）")
+        }.toString()
+        return ToolResult(payload, result.isError)
     }
 
     /**
