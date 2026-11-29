@@ -63,7 +63,7 @@ import kotlinx.coroutines.launch
  * 连接信息卡与「复制 JSON 配置」放在令牌页，M1 不重复呈现。
  */
 @Composable
-fun StatusScreen() {
+fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
     val context = LocalContext.current
     val app = context.applicationContext as MimirApp
     val scope = rememberCoroutineScope()
@@ -307,6 +307,20 @@ fun StatusScreen() {
             }
         }
 
+        // ---- 权限入口 ----
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("权限", style = MaterialTheme.typography.titleMedium)
+                HorizontalDivider()
+                Text(
+                    text = "通知、电池优化、安装未知应用、Root 与 Shizuku 集中在一页，逐项显示状态并可直接申请。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(onClick = onOpenPermissions) { Text("打开权限页") }
+            }
+        }
+
         // ---- 检查更新 / OTA ----
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -399,18 +413,23 @@ fun StatusScreen() {
 
                     is UpdateUiState.InstallBlocked -> {
                         Text(
-                            text = "需要在系统设置里允许安装未知来源应用",
+                            text = "需要允许本应用安装未知来源的应用；点「去允许」跳到系统设置，返回后再点重试。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
-                        Button(onClick = {
-                            val ok = UpdateInstaller.install(context, state.file)
-                            updateState = if (ok) {
-                                UpdateUiState.Downloaded(state.info, state.file)
-                            } else {
-                                UpdateUiState.InstallBlocked(state.info, state.file)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { openUnknownSourcesSettings(context) }) {
+                                Text("去允许")
                             }
-                        }) { Text("重试安装") }
+                            Button(onClick = {
+                                val ok = UpdateInstaller.install(context, state.file)
+                                updateState = if (ok) {
+                                    UpdateUiState.Downloaded(state.info, state.file)
+                                } else {
+                                    UpdateUiState.InstallBlocked(state.info, state.file)
+                                }
+                            }) { Text("重试安装") }
+                        }
                     }
 
                     is UpdateUiState.Failed -> {

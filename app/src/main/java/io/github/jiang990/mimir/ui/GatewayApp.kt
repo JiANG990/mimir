@@ -13,6 +13,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -27,9 +28,22 @@ import io.github.jiang990.mimir.R
 @Composable
 fun GatewayApp() {
     var selectedTab by remember { mutableIntStateOf(0) }
+    // 权限中心是二级页：盖在 tab 内容之上，返回后回到原来的 tab
+    var showPermissions by remember { mutableStateOf(false) }
     val tabs = listOf("状态", "令牌")
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        if (showPermissions) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                PermissionCenter(onBack = { showPermissions = false })
+            }
+            return@Surface
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -57,7 +71,7 @@ fun GatewayApp() {
                 }
             }
             when (selectedTab) {
-                0 -> StatusScreen()
+                0 -> StatusScreen(onOpenPermissions = { showPermissions = true })
                 else -> TokenScreen()
             }
         }
