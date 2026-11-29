@@ -31,6 +31,14 @@ class RateLimiter(
         return true
     }
 
+    /** 距离该 IP 限速窗口释放还有多少毫秒（0 表示当前未限速）。只读已有窗口状态，不新增状态。 */
+    @Synchronized
+    fun retryAfterMs(ip: String, now: Long = System.currentTimeMillis()): Long {
+        val hits = windows[ip] ?: return 0L
+        val oldest = hits.firstOrNull() ?: return 0L
+        return (oldest + windowMs - now).coerceAtLeast(0L)
+    }
+
     @Synchronized
     fun cooldownRemainingMs(ip: String, now: Long = System.currentTimeMillis()): Long {
         val until = cooldowns[ip] ?: return 0L
