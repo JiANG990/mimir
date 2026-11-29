@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.jiang990.mimir"
         minSdk = 26
         targetSdk = 35
-        versionCode = 60
-        versionName = "0.9.3"
+        versionCode = 61
+        versionName = "0.9.4"
     }
 
     lint {
