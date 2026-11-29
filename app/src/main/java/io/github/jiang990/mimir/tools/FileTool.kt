@@ -141,18 +141,43 @@ object FileTool : MimirTool {
         val path = args.stringOrNull("path")?.trim()
         if (path.isNullOrBlank()) return "缺少参数 path"
         if (op == "write" && args.stringOrNull("data_b64") == null) return "write 需要参数 data_b64"
+        if (!path.startsWith("/")) return "invalid_arguments: path 必须是绝对路径（以 / 开头）：$path"
+        if (path.any { it < ' ' || it == '\u007F' }) {
+            return "invalid_arguments: 路径含控制字符（禁止 NUL/换行/制表符等）：${path.map { if (it < ' ' || it == '\u007F') "\\u%04x".format(it.code) else it.toString() }.joinToString("")}"
+        }
+        val normalized = normalizePath(path)
         if (op == "delete") {
             // 必须在签发批准令牌之前拦下：否则审阅者会先收到一条「删除 /system」的申请，
             // 批准后才被 call() 拒绝，受保护路径的承诺就失效了。
-            val normalized = normalizePath(path)
             if (isProtectedPath(normalized) && !forceRequested(args)) {
                 // 「protected_path:」前缀由 ToolRegistry 识别为结构化错误码
                 return "protected_path: 拒绝删除系统关键路径 $normalized；" +
                     "该路径属于受保护范围（判定发生在签发批准令牌之前），确实要删请显式传 force:true"
             }
         }
+        // 存在性判定放在受保护判定之后：受保护的路径不必告诉调用方它存不存在。
+        // 只查 app 自己能 stat 的位置——`/data/adb`、`/system` 这类 app uid 看不到的路径
+        // 用 File.exists() 会把合法路径误判成不存在。
+        val statTarget = when (op) {
+            "delete" -> normalized
+            "write" -> normalized.substringBeforeLast('/').ifEmpty { "/" }
+            else -> null
+        }
+        if (statTarget != null && isAppReadableRoot(statTarget) && !java.io.File(statTarget).exists()) {
+            return if (op == "write") {
+                "not_found: 父目录不存在：$statTarget（write 不会自动建目录）"
+            } else {
+                "not_found: 路径不存在：$normalized（未签发批准令牌）"
+            }
+        }
         return null
     }
+
+    /** app 自身 uid 能 stat 的挂载根：只有这些位置适合在令牌前做存在性判定。 */
+    private fun isAppReadableRoot(normalized: String): Boolean =
+        listOf("/sdcard", "/storage/emulated/0", "/storage/self/primary").any { root ->
+            normalized == root || normalized.startsWith("$root/")
+        }
 
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
