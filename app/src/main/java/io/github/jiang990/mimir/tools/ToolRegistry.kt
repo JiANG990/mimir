@@ -204,6 +204,24 @@ class ToolRegistry(
             return ToolResult.error(text)
         }
 
+        // 单点前置：任何接受 path 的写类工具都在这里过一遍受保护路径判定。
+        // 各工具 validate() 里的同类调用保留为二次防线，但新增工具漏写时不会再漏判。
+        PathGuard.check(tool.name, args)?.let { reason ->
+            val separator = reason.indexOf(':')
+            val prefix = if (separator > 0) reason.substring(0, separator) else ""
+            val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
+            val code = if (hasCode) prefix else "invalid_arguments"
+            val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
+            val text = buildJsonObject {
+                put("code", code)
+                put("tool", tool.name)
+                put("error", message)
+                put("note", "路径判定未通过，未签发批准令牌")
+            }.toString()
+            LogBus.warn("路径校验失败：${tool.name} / $message", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+
         // 高危操作二次确认：第一次只发批准令牌与动作摘要，拿到 confirm 才真执行
         ApprovalPolicy.requiresApproval(tool, args)?.let { action ->
             val fingerprint = ApprovalGate.fingerprint(tool.name, args)

@@ -152,15 +152,18 @@ object UndoStore {
                 "file" -> when (op) {
                     "write" -> {
                         val path = args.stringOrNull("path")?.trim().orEmpty()
-                        val f = File(path)
-                        val existed = f.exists() && f.isFile
+                        // 与快照同源：app 身份看不到 root 路径，统一走特权通道探测
+                        val protectedPath = PathPolicy.isProtected(PathPolicy.normalize(path))
+                        val isDir = PrivilegedFs.isDir(ctx, path)
+                        val existed = !isDir && PrivilegedFs.exists(ctx, path)
+                        val oldSize = if (existed) PrivilegedFs.size(ctx, path).coerceAtLeast(0L) else 0L
                         buildJsonObject {
                             put("operation", "覆盖写入文件")
                             put("path", path)
                             put("existed_before", existed)
-                            put("old_size", if (existed) f.length() else 0L)
-                            // 超过备份上限的文件覆盖后无法回滚，预览要给计算结果而不是常量
-                            put("reversible", !existed || f.length() <= MAX_BACKUP_BYTES)
+                            put("old_size", oldSize)
+                            // 受保护路径不备份；超过备份上限也回滚不了。两者都必须给计算结果而不是常量
+                            put("reversible", !protectedPath && (!existed || oldSize <= MAX_BACKUP_BYTES))
                         }
                     }
                     "delete" -> {
@@ -296,10 +299,15 @@ object UndoStore {
 
     // ---- 各类快照 ----
 
-    private fun snapshotFileWrite(ctx: ToolContext, args: JsonObject): Snapshot {
+    private suspend fun snapshotFileWrite(ctx: ToolContext, args: JsonObject): Snapshot {
         val path = args.stringOrNull("path")?.trim().orEmpty()
-        val file = File(path)
-        val existed = file.exists() && file.isFile
+        // 存在性与大小必须用「真正执行写入的同一身份」探测：app uid 看不到 /data/adb、/system，
+        // 用 File.exists() 会把已存在的模块文件误判成新文件，给出 reversible:true 的假承诺，
+        // 撤销时反而 rm 掉一个本来就在的文件。
+        val protectedPath = PathPolicy.isProtected(PathPolicy.normalize(path))
+        val isDir = PrivilegedFs.isDir(ctx, path)
+        val existed = !isDir && PrivilegedFs.exists(ctx, path)
+        val oldSize = if (existed) PrivilegedFs.size(ctx, path).coerceAtLeast(0L) else 0L
         val bytes = try {
             args.stringOrNull("data_b64")?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }
         } catch (t: Throwable) {
@@ -308,9 +316,17 @@ object UndoStore {
         val extra = buildJsonObject {
             put("path", path)
             put("existed_before", existed)
-            put("old_size", if (existed) file.length() else 0L)
+            put("old_size", oldSize)
             put("new_size", bytes?.size ?: -1)
-            if (existed) put("old_sha256", sha256(file))
+            put("protected_path", protectedPath)
+        }
+        if (protectedPath) {
+            // 系统关键路径不接备份：app 身份读不到原内容，假装能回滚比直接说不能更危险。
+            // 与 pkg_manage uninstall 的处理对齐：固定 reversible:false。
+            val id = newId()
+            writeMeta(ctx, Meta(id, "file", "write", path, "file_protected", false, now(),
+                "系统关键路径，覆盖后无法回滚", extra))
+            return Snapshot(id, false, "系统关键路径，覆盖后无法回滚")
         }
         if (!existed) {
             // 新文件：撤销 = 删掉它，代价极低，也备份不了“空”
@@ -318,21 +334,22 @@ object UndoStore {
             writeMeta(ctx, Meta(id, "file", "write", path, "file_new", true, now(), "此前不存在，撤销将删除该文件", extra))
             return Snapshot(id, true, "新文件，撤销=删除")
         }
-        if (file.length() > MAX_BACKUP_BYTES) {
+        if (oldSize > MAX_BACKUP_BYTES) {
             val id = newId()
             writeMeta(
                 ctx,
                 Meta(id, "file", "write", path, "file_too_big", false, now(),
-                    "原文件 ${file.length()} 字节，超过 ${MAX_BACKUP_BYTES / 1024 / 1024}MB 备份上限，覆盖后无法回滚", extra),
+                    "原文件 ${oldSize} 字节，超过 ${MAX_BACKUP_BYTES / 1024 / 1024}MB 备份上限，覆盖后无法回滚", extra),
             )
             return Snapshot(id, false, "原文件过大，未备份")
         }
         val id = newId()
         val dir = File(root(ctx), id).apply { mkdirs() }
         try {
-            file.copyTo(File(dir, "backup.bin"), overwrite = true)
+            // 受保护路径已在上面提前返回；能走到这里的路径执行身份与本进程一致，可直接读回备份
+            File(path).copyTo(File(dir, "backup.bin"), overwrite = true)
             writeMeta(ctx, Meta(id, "file", "write", path, "file_backup", true, now(), "已备份原文件", extra))
-            return Snapshot(id, true, "已备份原文件 ${file.length()} 字节")
+            return Snapshot(id, true, "已备份原文件 ${oldSize} 字节")
         } catch (t: Throwable) {
             writeMeta(ctx, Meta(id, "file", "write", path, "file_backup_failed", false, now(),
                 "备份失败：${t.message ?: t.javaClass.simpleName}", extra))
@@ -751,20 +768,6 @@ object UndoStore {
         0L
     }
 
-    private fun sha256(file: File): String = try {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        digest.digest().joinToString("") { "%02x".format(it) }
-    } catch (t: Throwable) {
-        ""
-    }
 
     /** 供 `undo` 工具汇报用：把快照摘要转成 JSON 数组。 */
     fun listJson(ctx: ToolContext): String = buildJsonObject {

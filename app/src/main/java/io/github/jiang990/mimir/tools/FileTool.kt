@@ -114,11 +114,12 @@ object FileTool : MimirTool {
         if (normalized.contains('\\') && !PathPolicy.hasKnownMountRoot(normalized)) {
             return "invalid_arguments: 路径不属于任何已知挂载点，疑似非法路径：$path"
         }
-        if (op == "delete") {
-            // 必须在签发批准令牌之前拦下：否则审阅者会先收到一条「删除 /system」的申请，
-            // 批准后才被 call() 拒绝，受保护路径的承诺就失效了。
-            // 判定规则与 download 等工具共用 PathPolicy，避免两处各写一份后漂移。
-            PathPolicy.checkWritable(path, forceRequested(args), "删除")?.let { return it }
+        if (op == "delete" || op == "write") {
+            // 必须在签发批准令牌之前拦下：否则审阅者会先收到一条「删除 /system」「写入 /data/adb」的
+            // 申请，批准后才被 call() 拒绝，受保护路径的承诺就失效了。
+            // write 与 delete / download 共用同一份 PathPolicy 判定——历史上 write 漏过一次。
+            val verb = if (op == "write") "写入" else "删除"
+            PathPolicy.checkWritable(path, forceRequested(args), verb)?.let { return it }
         }
         // 存在性判定放在受保护判定之后：受保护的路径不必告诉调用方它存不存在。
         // 只查 app 自己能 stat 的位置——`/data/adb`、`/system` 这类 app uid 看不到的路径

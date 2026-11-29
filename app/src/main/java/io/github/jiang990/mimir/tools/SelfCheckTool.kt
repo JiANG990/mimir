@@ -324,6 +324,19 @@ object SelfCheckTool : MimirTool {
         // 这类漏检在历史缺陷里反复出现（file 修好了，download 的 path 还漏着），
         // 所以用同一份探针把「路径必须过保护判定」「非法内容必须在签令牌前被拒」
         // 「状态必须查存在性」在多处一起断言，任何一处退化都会在这里报出来。
+        // 枚举驱动：凡是声明了 path 参数的写类工具都必须被下面这组探针覆盖。
+        // 以前是点名式断言，新工具加进来不会被检查，于是「修一个漏一个」反复发生。
+        results.add(assertCase("path_policy:coverage") {
+            val declared = tools
+                .filter { !it.readOnly }
+                .filter { tool -> (tool.inputSchema()["properties"] as? JsonObject)?.containsKey("path") == true }
+                .map { it.name }
+                .toSet()
+            val covered = setOf("file", "download")
+            val missing = declared - covered
+            if (missing.isEmpty()) null else "以下写类工具声明了 path 但未纳入受保护路径断言：${missing.sorted()}"
+        })
+
         listOf("/data/adb/x", "/system/x", "/proc/x", "/").forEach { probe ->
             results.add(assertCase("path_policy:file:write:$probe") {
                 val reason = FileTool.validate(
