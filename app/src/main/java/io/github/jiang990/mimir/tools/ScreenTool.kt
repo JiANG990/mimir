@@ -60,6 +60,31 @@ object ScreenTool : MimirTool {
         put("required", buildJsonArray { add(JsonPrimitive("op")) })
     }
 
+    /**
+     * 参数校验：必须在签发批准令牌之前把 scale 值域拦下。
+     *
+     * 以前只在 `call()` 里 `coerceIn(0.1, 1.0)`：`scale=0` / `99` / `-1` 都会被静默夹到边界
+     * 然后正常截图，调用方拿到一张并非自己要求尺寸的图却毫无察觉。schema 早就声明了
+     * `minimum:0.1`、`maximum:1.0`，声明与实现对不上，这里把声明变成可执行检查。
+     * 不传 scale 仍是 1.0 原图，合法路径行为不变。
+     */
+    override fun validate(args: JsonObject): String? {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+            ?: return "缺少参数 op（目前仅支持 capture）"
+        if (op != "capture") return "未知 op：$op（目前仅支持 capture）"
+
+        if (!args.containsKey("scale")) return null
+        val raw = (args["scale"] as? JsonPrimitive)?.contentOrNull
+        val scale = raw?.toDoubleOrNull()
+        if (scale == null) {
+            return "invalid_arguments: scale 需为数字，且在 ${MIN_SCALE}..${MAX_SCALE} 之间（当前 ${raw ?: "null"}）"
+        }
+        if (scale !in MIN_SCALE..MAX_SCALE) {
+            return "invalid_arguments: scale 需在 ${MIN_SCALE}..${MAX_SCALE} 之间（当前 $raw）"
+        }
+        return null
+    }
+
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
             ?: return ToolResult.error("缺少参数 op")
@@ -68,7 +93,8 @@ object ScreenTool : MimirTool {
         // 默认 1.0：不传 scale 就是原图。以前默认 0.5 却把字段叫 scaled，
         // 调用方会把「默认行为」误读成「自己要求缩放过」。
         val rawScale = (args["scale"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()
-        val scale = (rawScale ?: 1.0).coerceIn(0.1, 1.0)
+        // validate() 已拦住越界值；这里的 coerceIn 只是纵深防御（例如直接调用 call() 的场景）。
+        val scale = (rawScale ?: 1.0).coerceIn(MIN_SCALE, MAX_SCALE)
         val timeoutMs = (args.intOrNull("timeout_ms") ?: ShellRunner.DEFAULT_TIMEOUT_MS)
             .coerceIn(100, ShellRunner.MAX_TIMEOUT_MS)
 
@@ -165,4 +191,8 @@ object ScreenTool : MimirTool {
 
     private fun quote(value: String): String =
         "'" + value.replace("'", "'\\''") + "'"
+
+    /** 与 schema 的 minimum / maximum 保持一致。 */
+    private const val MIN_SCALE = 0.1
+    private const val MAX_SCALE = 1.0
 }

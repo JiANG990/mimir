@@ -66,7 +66,7 @@ object WaitTool : MimirTool {
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val until = args.stringOrNull("until")?.trim()
         if (until.isNullOrEmpty()) {
-            return@withContext ToolResult.error("缺少参数 until（port:18100 | package:com.x | log:PATTERN | gateway_alive）")
+            return@withContext invalidArgument("缺少参数 until（port:18100 | package:com.x | log:PATTERN | gateway_alive）")
         }
         val requestedTimeout = (args.intOrNull("timeout_ms") ?: 60_000).coerceIn(500, 120_000)
         val effectiveTimeout = requestedTimeout.coerceAtMost(MAX_EFFECTIVE_WAIT_MS)
@@ -85,29 +85,29 @@ object WaitTool : MimirTool {
                 value = until.removePrefix("port:").trim()
                 val parsed = value.toIntOrNull()
                 if (parsed == null || parsed !in 1..65535) {
-                    return@withContext ToolResult.error("until 的端口非法：$value（应为 1–65535）")
+                    return@withContext invalidArgument("until 的端口非法：$value（应为 1–65535）")
                 }
                 port = parsed
             }
             until.startsWith("package:") -> {
                 kind = "package"
                 value = until.removePrefix("package:").trim()
-                if (value.isEmpty()) return@withContext ToolResult.error("until 缺少包名：$until")
+                if (value.isEmpty()) return@withContext invalidArgument("until 缺少包名：$until")
                 if (!PACKAGE_PATTERN.matches(value)) {
-                    return@withContext ToolResult.error("until 的包名非法：$value")
+                    return@withContext invalidArgument("until 的包名非法：$value")
                 }
             }
             until.startsWith("log:") -> {
                 kind = "log"
                 value = until.removePrefix("log:")
-                if (value.isBlank()) return@withContext ToolResult.error("until 缺少日志匹配串：$until")
+                if (value.isBlank()) return@withContext invalidArgument("until 缺少日志匹配串：$until")
                 pattern = try {
                     Regex(value)
                 } catch (e: IllegalArgumentException) {
-                    return@withContext ToolResult.error("until 的日志正则非法：${e.message ?: "无法编译"}")
+                    return@withContext invalidArgument("until 的日志正则非法：${e.message ?: "无法编译"}")
                 }
             }
-            else -> return@withContext ToolResult.error(
+            else -> return@withContext invalidArgument(
                 "until 格式非法：$until（应为 port:… / package:… / log:… / gateway_alive）",
             )
         }
@@ -222,6 +222,21 @@ object WaitTool : MimirTool {
         val hit = result.stdout.lines().firstOrNull { pattern.containsMatchIn(it) }
         return hit?.let { "日志命中：${it.trim().take(300)}" }
     }
+
+    /**
+     * call() 内的纵深防御：正常情况下 validate 层会先拒绝（见 [MimirTool.validate]），
+     * 这里再拦一次，返回与 validate 相同的结构化错误码。
+     *
+     * wait 是只读工具、不签发批准令牌，所以 note 写「参数校验未通过，未执行」，
+     * 不能沿用可写工具的「未签发批准令牌」文案。
+     */
+    private fun invalidArgument(message: String): ToolResult = ToolResult.error(
+        buildJsonObject {
+            put("code", "invalid_arguments")
+            put("error", message)
+            put("note", "参数校验未通过，未执行")
+        }.toString(),
+    )
 
     private val PACKAGE_PATTERN = Regex("""[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+""")
 
