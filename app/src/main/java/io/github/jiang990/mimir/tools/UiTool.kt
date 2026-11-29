@@ -2,7 +2,9 @@ package io.github.jiang990.mimir.tools
 
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -101,6 +103,17 @@ object UiTool : MimirTool {
             .replace(Regex(">\\s+<"), "><")
             .replace(Regex("\\s+"), " ")
             .trim()
+        // 息屏/锁屏时 dump 只剩状态栏窗口，内容正确但调用方容易误判成「抓取坏了」，
+        // 所以把「抓到的是谁、有多少可点」直接算出来，不让 AI 从 70 个节点里猜。
+        val packages = PACKAGE_ATTR.findAll(rawInput)
+            .map { it.groupValues[1] }
+            .filter { it.isNotBlank() }
+            .toList()
+        val pkgCounts = packages.groupingBy { it }.eachCount().toList().sortedByDescending { it.second }
+        val foreground = pkgCounts.firstOrNull()?.first
+        val clickable = Regex("""\bclickable="true"""").findAll(rawInput).count()
+        val onlySystemUi = packages.isNotEmpty() && packages.all { it == "com.android.systemui" }
+
         val bytes = compact.toByteArray(Charsets.UTF_8)
         val truncated = bytes.size > MAX_XML_BYTES
         val text = if (truncated) String(bytes, 0, MAX_XML_BYTES, Charsets.UTF_8) else compact
@@ -111,10 +124,19 @@ object UiTool : MimirTool {
             put("truncated", truncated)
             put("redacted_system_ui", redact)
             put("redacted_nodes", redactedPair.second)
+            put("node_count", packages.size)
+            put("foreground_package", foreground?.let { JsonPrimitive(it) } ?: JsonNull)
+            putJsonObject("packages") { pkgCounts.take(5).forEach { (name, n) -> put(name, n) } }
+            put("clickable_nodes", clickable)
+            put("likely_screen_off", onlySystemUi)
+            if (onlySystemUi) {
+                put("note", "只有状态栏/锁屏窗口（com.android.systemui）：设备可能息屏或锁屏，这不是抓取失败；点亮屏幕后重试可拿到前台应用")
+            }
         }.toString()
     }
 
     private val NODE_TAG = Regex("""<node\b[^>]*>""")
+    private val PACKAGE_ATTR = Regex("""\bpackage="([^"]*)"""")
     private val TEXT_ATTR = Regex("""(\btext=")([^"]*)(")""")
 
     @Volatile
