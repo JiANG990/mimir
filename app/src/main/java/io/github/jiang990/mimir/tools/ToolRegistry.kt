@@ -197,14 +197,18 @@ class ToolRegistry(
             val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
             val code = if (hasCode) prefix else "invalid_arguments"
             val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
+            // note 必须与 code 语义一致：job_not_found / not_found 是「对象不存在」，
+            // 说成「参数校验未通过」会误导调用方去改参数或找授权
+            val note = when {
+                code != "invalid_arguments" -> "前置检查未通过（$code），未签发批准令牌"
+                tool.readOnly -> "参数校验未通过，未执行"
+                else -> "参数校验未通过，未签发批准令牌"
+            }
             val text = buildJsonObject {
                 put("code", code)
                 put("tool", tool.name)
                 put("error", message)
-                put(
-                    "note",
-                    if (tool.readOnly) "参数校验未通过，未执行" else "参数校验未通过，未签发批准令牌",
-                )
+                put("note", note)
             }.toString()
             LogBus.warn("参数校验失败：${tool.name} / $message", sourceIp, tool.name)
             return ToolResult.error(text)

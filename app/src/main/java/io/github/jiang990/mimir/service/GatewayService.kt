@@ -54,6 +54,7 @@ class GatewayService : Service() {
     private var startJob: Job? = null
     private var httpServer: HttpGatewayServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
     private lateinit var app: MimirApp
     private lateinit var backendManager: BackendManager
@@ -283,7 +284,6 @@ class GatewayService : Service() {
      *
      * 规范要求：wakelock 必须即用即放，长期持有可能被判为后台高耗电（真机被厂商
      * 限流/冻结过）。这里用 acquire(timeout) 兜底，加上 [keepAwakeWhileActive] 的
-     * 空闲检测，最近 [WAKE_HOLD_AFTER_ACTIVITY_MS] 没有连接就让它自然过期。
      */
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
@@ -294,15 +294,35 @@ class GatewayService : Service() {
         }
     }
 
-    /** 有流量就续期，长时间没连接就让 wakelock 过期，避免常驻高耗电。 */
+    /**
+     * Wi-Fi 锁：Doze 期间即使持有 CPU 锁，Wi-Fi 也会因省电被挂起，表现为
+     * 「TCP 能连上但从无响应」。锁屏后网关要保持可达，这两把锁缺一不可。
+     */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        val wifi = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE)
+            as? android.net.wifi.WifiManager ?: return
+        wifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "mimir:wifi")
+            .apply {
+                setReferenceCounted(false)
+                runCatching { acquire() }
+            }
+    }
+
+    /**
+     * 只要网关在运行就无条件续期 CPU 锁与 Wi-Fi 锁。
+     *
+     * 以前按「最近有连接」决定是否续期：空闲 10 分钟后锁自动过期，锁屏随即被
+     * 系统/厂商冻结，客户端表现是「TCP 连上但 6 秒无响应」（code=000）。
+     * 对一个需要长期在线的服务，空闲恰恰是最需要保持唤醒的时候，所以取消活动门控。
+     */
     private fun keepAwakeWhileActive() {
+        acquireWifiLock()
         scope.launch {
             while (!shuttingDown) {
-                delay(30_000)
-                val last = GatewayState.lastAcceptElapsedMs.value
-                if (last > 0 && SystemClock.elapsedRealtime() - last < WAKE_HOLD_AFTER_ACTIVITY_MS) {
-                    acquireWakeLock()
-                }
+                delay(4 * 60_000L)
+                acquireWakeLock()
+                acquireWifiLock()
             }
         }
     }
@@ -312,6 +332,10 @@ class GatewayService : Service() {
             if (lock.isHeld) runCatching { lock.release() }
         }
         wakeLock = null
+        wifiLock?.let { lock ->
+            if (lock.isHeld) runCatching { lock.release() }
+        }
+        wifiLock = null
     }
 
     private fun createNotificationChannel() {
@@ -380,8 +404,6 @@ class GatewayService : Service() {
         /** wakelock 单次持有上限，到期自动释放（规范要求不能无限期持有）。 */
         private const val WAKE_TIMEOUT_MS = 10 * 60_000L
 
-        /** 最近这么长时间内有连接活动，才续期 wakelock。 */
-        private const val WAKE_HOLD_AFTER_ACTIVITY_MS = 10 * 60_000L
 
         fun start(context: Context) {
             val intent = Intent(context, GatewayService::class.java).setAction(ACTION_START)

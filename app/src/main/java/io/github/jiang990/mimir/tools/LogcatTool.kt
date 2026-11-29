@@ -15,6 +15,12 @@ import io.github.jiang990.mimir.mcp.stringOrNull
  *
  * 命令：`logcat -d -t <lines>`，可选 `--pid`。`filter` 在服务端做子串过滤，
  * 避免把整个缓冲区回传给客户端。
+ *
+ * `lines` 的精确语义：`logcat -t N` 是**按 buffer** 取尾部，默认 buffer 集
+ * （main / system / crash）会各自贡献记录，再加上 `--------- beginning of <buffer>`
+ * 这类分隔行，所以 `-t N` 的输出物理行数经常大于 N。这里在返回前统一处理：
+ * 分隔行从响应里去掉（它们不是日志记录），只保留最后 N 条记录，物理行数保证 <= `lines`；
+ * 只要发生过任何裁切（行数裁切、去掉分隔行、字节预算截断）就置 `truncated:true`。
  */
 object LogcatTool : MimirTool {
 
@@ -110,27 +116,67 @@ object LogcatTool : MimirTool {
             )
         }
 
-        // 以前直接返回纯文本，超限后既不声明也不落盘；现在与 net conns 同规格。
-        val allLines = filtered.lines()
-        val budget = MAX_TEXT_BYTES
+        // `-t N` 是按 buffer 取尾部：默认 main/system/crash 三个 buffer 各贡献一段，
+        // 段与段之间还有 `--------- beginning of ...` 分隔行。先去掉尾部空行、
+        // 识别分隔行，再只保留最后 N 条真正的日志记录，保证 lines_returned <= lines。
+        val rawLines = filtered.lines().dropLastWhile { it.isEmpty() }
+        val separatorCount = rawLines.count { isBufferSeparator(it) }
+        val allLines = rawLines.filterNot { isBufferSeparator(it) }
+        val lineCut = allLines.size > lines
+        val selected = if (lineCut) allLines.takeLast(lines) else allLines
+
+        if (selected.isEmpty()) {
+            return ToolResult.ok(
+                buildJsonObject {
+                    put("lines_returned", 0)
+                    put("total_lines", 0)
+                    put("truncated", separatorCount > 0)
+                    if (separatorCount > 0) {
+                        put("note", "缓冲区分隔行（--------- beginning of ...）不计入 lines，已从响应中去掉")
+                    }
+                    put("log", "（只有缓冲区分隔行，没有日志记录）")
+                }.toString(),
+            )
+        }
+
+        // 字节预算在行裁切之后再做一层：大响应仍然落盘，响应体只带裁切后的内容。
         val kept = StringBuilder()
         var returned = 0
-        for (line in allLines) {
-            if (kept.length + line.length + 1 > budget) break
+        for (line in selected) {
+            if (kept.length + line.length + 1 > MAX_TEXT_BYTES) break
             kept.append(line).append('\n')
             returned++
         }
-        val truncated = returned < allLines.size
+        val byteCut = returned < selected.size
+        // 任何形式的裁切都要显式声明：行数裁切、去掉分隔行、字节预算截断。
+        val truncated = lineCut || byteCut || separatorCount > 0
+        // full_output_path 保存裁切前的原文（过滤之后、行裁切之前），含分隔行。
         val fullPath = if (truncated) spill(ctx, filtered) else null
         val text = buildJsonObject {
             put("lines_returned", returned)
             put("total_lines", allLines.size)
             put("truncated", truncated)
+            if (truncated) put("truncated_reason", truncatedReason(lines, lineCut, byteCut, separatorCount))
+            if (separatorCount > 0) {
+                put("note", "缓冲区分隔行（--------- beginning of ...）不计入 lines，已从响应中去掉")
+            }
             put("full_output_path", fullPath?.let { kotlinx.serialization.json.JsonPrimitive(it) }
                 ?: kotlinx.serialization.json.JsonNull)
             put("log", kept.toString())
         }.toString()
         return ToolResult.ok(text)
+    }
+
+    /** logcat 的缓冲区分隔行：`--------- beginning of main` 等，不是日志记录。 */
+    private fun isBufferSeparator(line: String): Boolean =
+        line.startsWith("--------- beginning of ")
+
+    private fun truncatedReason(lines: Int, lineCut: Boolean, byteCut: Boolean, separatorCount: Int): String {
+        val reasons = mutableListOf<String>()
+        if (lineCut) reasons.add("行数超过 lines，只保留最后 $lines 行")
+        if (separatorCount > 0) reasons.add("去掉 $separatorCount 条缓冲区分隔行")
+        if (byteCut) reasons.add("超过 ${MAX_TEXT_BYTES / 1024} KiB 文本预算")
+        return reasons.joinToString("；").ifEmpty { "已裁切" }
     }
 
     /** 完整日志落盘，返回绝对路径；失败返回 null。 */

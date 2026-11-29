@@ -7,12 +7,12 @@ package io.github.jiang990.mimir.tools
  * action 摘要，所以必须在签发批准令牌之前就把字符集卡死：`com.x;echo PWNED`、
  * `com.x$(id)`、反引号、换行、`../../etc` 这类载荷一个都不能过。
  *
- * 规则：只允许字母、数字、下划线、点；必须以字母开头；至少两段（`a.b`）；
+ * 规则：只允许字母、数字、下划线、点；必须以字母开头；段数不限（`android`、`a.b` 都合法）；
  * 每段以字母开头；总长度 1..255。首尾空白由调用方先 `trim()` 再传入。
  */
 internal object PackageNames {
 
-    private val RE = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+    private val RE = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*$")
 
     private const val MIN_LEN = 1
     private const val MAX_LEN = 255
@@ -31,7 +31,7 @@ internal object PackageNames {
                 "必须以字母开头，长度 $MIN_LEN..$MAX_LEN；分号、\$、反引号、换行、斜杠等一律拒绝）"
         }
         if (!RE.matches(raw)) {
-            return "包名格式非法：${raw.take(64)}（需形如 com.example.app：至少两段，每段以字母开头，" +
+            return "包名格式非法：${raw.take(64)}（需形如 com.example.app 或 android：每段以字母开头，" +
                 "只允许字母、数字、下划线和点，长度 $MIN_LEN..$MAX_LEN）"
         }
         return null

@@ -90,30 +90,37 @@ object FileTool : MimirTool {
                     "超过写入上限 $MAX_WRITE_BYTES 字节（请拆分后用 shell 分块写入）"
             }
         }
-        if (op == "read") {
-            // 以前是 coerce 静默夹取：limit=0 会变成 1 字节、limit=5000000 会截成 1 MiB，
-            // 调用方拿到的数据与字面参数不符却没有任何信号。改成显式拒绝并给出正确用法。
-            // offset 超过文件尾不在此列：那是分页读到末尾的正常终止，返回空内容。
-            // 以前 intOrNull 溢出会得到 null，再被当成 0：请求第 1e12 字节却拿到第 0 字节。
-            // 现在「传了 offset 但解析不了」一律拒绝，不再静默回退。
+        if (op == "read" || op == "list") {
+            // offset/limit 对 read 是字节、对 list 是条目；两者都必须显式校验，
+            // 不能静默夹取（以前 list 干脆完全忽略这两个参数，传了也返回整表）。
+            // 「传了解析不了」同样拒绝，不再退回默认/0。
             if (args.containsKey("offset")) {
                 val raw = (args["offset"] as? kotlinx.serialization.json.JsonPrimitive)?.content
                 val offset = raw?.toLongOrNull()
                     ?: return "invalid_arguments: offset 需为整数（0..$MAX_OFFSET），" +
-                        "当前值无法解析：${raw ?: "null"}；分页请从 0 开始"
+                        "当前值无法解析：${raw ?: "null"}；read 是字节偏移、list 是条目偏移，分页都从 0 开始"
                 if (offset < 0) {
-                    return "invalid_arguments: 参数 offset 需 >= 0（当前 $offset）；分页请从 0 开始"
+                    return "invalid_arguments: 参数 offset 需 >= 0（当前 $offset；read=字节偏移，list=条目偏移）"
                 }
                 if (offset > MAX_OFFSET) {
                     return "invalid_arguments: 参数 offset 需 <= $MAX_OFFSET（当前 $offset）"
                 }
             }
-            val limit = args.intOrNull("limit")
-            if (limit != null && limit < 1) {
-                return "invalid_arguments: 参数 limit 需 >= 1（当前 $limit）；要读全文请省略 limit"
-            }
-            if (limit != null && limit > MAX_READ_BYTES) {
-                return "invalid_arguments: 参数 limit 需 <= $MAX_READ_BYTES（当前 $limit）；超过上限请配合 offset 分页"
+            if (args.containsKey("limit")) {
+                val raw = (args["limit"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                val limit = raw?.toIntOrNull()
+                    ?: return "invalid_arguments: limit 需为整数，当前值无法解析：${raw ?: "null"}" +
+                        "（read 按字节、list 按条目）"
+                if (limit < 1) {
+                    return "invalid_arguments: 参数 limit 需 >= 1（当前 $limit；read=字节数，list=条目数）"
+                }
+                if (op == "read" && limit > MAX_READ_BYTES) {
+                    return "invalid_arguments: 参数 limit 需 <= $MAX_READ_BYTES（read 单次字节上限，当前 $limit）；" +
+                        "超过上限请配合 offset 分页"
+                }
+                if (op == "list" && limit > MAX_LIST) {
+                    return "invalid_arguments: 参数 limit 需 <= $MAX_LIST（list 单页条目上限，当前 $limit）"
+                }
             }
         }
         if (!path.startsWith("/")) return "invalid_arguments: path 必须是绝对路径（以 / 开头）：$path"
@@ -191,15 +198,21 @@ object FileTool : MimirTool {
                 put("type", "integer")
                 put("maximum", MAX_OFFSET)
                 put("minimum", 0)
-                put("description", "read 起始字节，默认 0；超过文件长度时返回空内容而非报错")
-                put("x-error-hint", "分页请从 0 开始，按 limit 递增")
+                put(
+                    "description",
+                    "read=字节偏移，list=条目偏移；默认 0。read 超过文件长度、list 超过 total 时返回空结果而非报错",
+                )
+                put("x-error-hint", "read 按字节、list 按条目分页，都从 0 开始递增")
             }
             putJsonObject("limit") {
                 put("type", "integer")
                 put("minimum", 1)
                 put("maximum", MAX_READ_BYTES)
-                put("description", "read 最多读取字节，默认 1 MiB，上限 1 MiB")
-                put("x-error-hint", "要读全文请省略 limit；超过上限请配合 offset 分页")
+                put(
+                    "description",
+                    "read=最多读取字节（默认 1 MiB，上限 1 MiB）；list=最多返回条目（默认 $MAX_LIST，上限 $MAX_LIST）",
+                )
+                put("x-error-hint", "read 要读全文请省略 limit；list 默认整表，超过 MAX_LIST 时 truncated=true")
             }
             putJsonObject("force") {
                 put("type", "boolean")
@@ -228,7 +241,7 @@ object FileTool : MimirTool {
         when (op) {
             "read" -> read(ctx, pathText, args)
             "write" -> write(ctx, pathText, args)
-            "list" -> list(ctx, pathText)
+            "list" -> list(ctx, pathText, args)
             "stat" -> stat(ctx, pathText)
             "delete" -> delete(ctx, pathText, args)
             else -> ToolResult.error("不支持的 op：$op（可选 read|write|list|stat|delete）")
@@ -396,7 +409,7 @@ object FileTool : MimirTool {
         )
     }
 
-    private suspend fun list(ctx: ToolContext, dir: String): ToolResult {
+    private suspend fun list(ctx: ToolContext, dir: String, args: JsonObject): ToolResult {
         val identity = whoami(ctx)
         val st = ctx.shell.run("stat -c '%F' ${quote(dir)} 2>&1", 8_000)
         val kind = st.stdout.trim()
@@ -427,14 +440,30 @@ object FileTool : MimirTool {
                 put("mtime", (parts[2].toLongOrNull() ?: 0L) * 1000)
             }
         }
-        val shown = entries.take(MAX_LIST)
+        val total = entries.size
+        // truncated 是「整表超过一页上限」，与分页无关；分页只截取 start..start+limit 这一段。
+        val truncated = total > MAX_LIST
+        // validate() 已拦下非法值；这里 coerce 只是直接调用 call() 时的纵深防御。
+        val start = ((args["offset"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            ?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
+        val pageSize = ((args["limit"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+            ?.toIntOrNull() ?: MAX_LIST).coerceIn(1, MAX_LIST)
+        // offset 超过 total 时返回空页且 has_more=false；不回退到 0，也不报错。
+        val page: List<JsonObject> = if (start >= total) {
+            emptyList()
+        } else {
+            entries.subList(start.toInt(), minOf(start + pageSize, total.toLong()).toInt())
+        }
+        val hasMore = start + page.size < total
         return ToolResult.ok(
             buildJsonObject {
                 put("path", dir)
-                put("entries", buildJsonArray { shown.forEach { add(it) } })
-                put("returned", shown.size)
-                put("total", entries.size)
-                put("truncated", shown.size < entries.size)
+                put("entries", buildJsonArray { page.forEach { add(it) } })
+                put("offset", start)
+                put("returned", page.size)
+                put("total", total)
+                put("has_more", hasMore)
+                put("truncated", truncated)
                 put("identity", identity)
             }.toString(),
         )
