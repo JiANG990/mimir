@@ -29,6 +29,9 @@ object JobTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.JOB)
 
+    /** job_id 白名单：与 [JobStore] 生成的 `job-<序号>` 格式一致，同时拒绝路径/命令注入字符。 */
+    private val JOB_ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
+
     override fun mutating(args: JsonObject): Boolean {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         return op == "start" || op == "kill"
@@ -38,6 +41,26 @@ object JobTool : MimirTool {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（start|status|list|kill）"
         if (op !in setOf("start","status","list","kill")) return "op 非法：$op（可选 start|status|list|kill）"
+
+        // 值域校验必须在签发批准令牌之前完成：空 cmd、空/非法 job_id 都不能
+        // 被包装成一条正常申请送给人审阅。
+        when (op) {
+            "start" -> {
+                if (args.stringOrNull("cmd").isNullOrBlank()) return "start 需要参数 cmd（不能为空白）"
+            }
+            "status", "kill" -> {
+                val id = args.stringOrNull("job_id")?.trim()
+                if (id.isNullOrBlank()) return "$op 需要参数 job_id"
+                if (!JOB_ID_PATTERN.matches(id)) {
+                    return "job_id 非法：$id（合法格式：字母/数字/下划线/连字符，1-64 字符）"
+                }
+                // kill 是破坏性操作：存在性检查也放在令牌之前，避免不存在的 job
+                // 也走一遍人审。JobStore 是进程内单例、不依赖 ToolContext，
+                // 因此 validate 阶段可以直接查询；JobStore 不清理已结束任务，
+                // 这里不会误杀「刚好结束」的 id。
+                if (op == "kill" && JobStore.status(id) == null) return "找不到 job：$id"
+            }
+        }
         return null
     }
 

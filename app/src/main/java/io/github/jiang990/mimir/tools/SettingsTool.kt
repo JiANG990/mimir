@@ -34,6 +34,20 @@ object SettingsTool : MimirTool {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（get|put）"
         if (op !in setOf("get","put")) return "op 非法：$op（可选 get|put）"
+
+        // 值域校验必须在签发批准令牌之前完成：否则非法 ns/key 会被包装成
+        // 一条看起来正常的「修改 xxx = xxx」申请送给人审阅。
+        val ns = args.stringOrNull("ns")?.trim()
+        if (ns.isNullOrEmpty()) return "缺少参数 ns（可选 system|secure|global）"
+        if (ns !in NAMESPACES) return "ns 非法：$ns（可选 system|secure|global）"
+
+        val key = args.stringOrNull("key")
+        if (key.isNullOrBlank()) return "缺少参数 key（不能为空白）"
+
+        if (op == "put") {
+            if (!args.containsKey("value")) return "缺少参数 value（put 必填，可为空字符串）"
+            if (args.stringOrNull("value") == null) return "value 非法：必须是字符串（可为空字符串）"
+        }
         return null
     }
 

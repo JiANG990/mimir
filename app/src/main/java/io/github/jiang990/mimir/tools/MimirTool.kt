@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.jiang990.mimir.privilege.Cap
 import io.github.jiang990.mimir.privilege.PrivBackend
 import io.github.jiang990.mimir.shell.ShellRunner
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -26,7 +27,37 @@ enum class RiskLevel(val label: String) {
 class ToolResult(val text: String, val isError: Boolean = false) {
     companion object {
         fun ok(text: String): ToolResult = ToolResult(text, isError = false)
-        fun error(text: String): ToolResult = ToolResult(text, isError = true)
+
+        /**
+         * 失败返回。
+         *
+         * MCP 客户端对同一个工具必须有稳定的解析路径，所以这里统一兜底：已经是 JSON 对象的
+         * 结构化错误（工具自己用 buildJsonObject 拼的）原样透传；纯文本错误一律包成
+         * `{"code":"tool_error","error":"…"}`。否则同一个工具成功返回 JSON、失败返回裸字符串，
+         * 调用方得写两套解析，也分不清是参数错还是执行错。
+         */
+        fun error(text: String): ToolResult =
+            ToolResult(if (isJsonObjectText(text)) text else wrapError("tool_error", text, null), isError = true)
+
+        /** 显式结构化错误：code 用下划线小写，hint 用于给排查命令。 */
+        fun error(code: String, text: String, hint: String? = null): ToolResult =
+            ToolResult(wrapError(code, text, hint), isError = true)
+
+        private fun isJsonObjectText(text: String): Boolean {
+            val t = text.trim()
+            if (!t.startsWith("{") || !t.endsWith("}")) return false
+            return try {
+                Json.parseToJsonElement(t) is JsonObject
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private fun wrapError(code: String, text: String, hint: String?): String = buildJsonObject {
+            put("code", code)
+            put("error", text)
+            if (hint != null) put("hint", hint)
+        }.toString()
     }
 }
 
@@ -70,7 +101,30 @@ interface MimirTool {
      * 批准闸门的价值是「人看一眼能不能执行」，所以非法参数必须在发令牌前就被拒绝，
      * 否则非法操作会被包装成一条看起来正常的 action 送给人审阅。返回 null 表示通过。
      */
-    fun validate(args: JsonObject): String? = null
+    fun validate(args: JsonObject): String? = rejectUnknownArguments(args)
+
+    /**
+     * 未声明参数的兜底拒绝。
+     *
+     * 网关层（ToolRegistry）在 validate 之前已按 schema 白名单拒绝一次，这里再兜一次是为了
+     * 让「工具自身的契约」也成立：任何拿工具对象直接调用的路径（自检、将来别的入口）都不该
+     * 静默吞掉 schema 里没有的参数。返回 `错误码: 说明` 由网关映射成结构化错误。
+     */
+    fun rejectUnknownArguments(args: JsonObject): String? {
+        val declared = declaredPropertyKeys()
+        if (declared.isEmpty()) return null
+        val unknown = args.keys - declared - setOf("confirm")
+        if (unknown.isEmpty()) return null
+        val allowed = declared.sorted().joinToString("|")
+        return "invalid_arguments: 未知参数：${unknown.joinToString(",")}（可选 $allowed）"
+    }
+
+    /** schema 里声明的 properties 键；解析失败返回空集表示「不做兜底」。 */
+    fun declaredPropertyKeys(): Set<String> = try {
+        (inputSchema()["properties"] as? JsonObject)?.keys ?: emptySet()
+    } catch (_: Throwable) {
+        emptySet()
+    }
 
     /**
      * 本次调用是否会改变设备状态。工具级的 [readOnly] 只能说明「最坏情况」，

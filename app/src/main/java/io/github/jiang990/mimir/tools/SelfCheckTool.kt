@@ -1,0 +1,368 @@
+package io.github.jiang990.mimir.tools
+
+import io.github.jiang990.mimir.mcp.booleanOrNull
+import io.github.jiang990.mimir.privilege.Cap
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+
+/**
+ * `selfcheck`（core / safe）——把 schema 里声明的约束变成可执行断言，跑一遍工具目录。
+ *
+ * 为什么需要它：单元测试测的是「你以为的契约」，而 schema 承诺和实现脱节只有把声明
+ * 当断言跑一遍全工具才看得见——例如 schema 声明了受保护路径却拦不住、声明结构化错误
+ * 却回纯文本、声明只读却可写。
+ *
+ * 断言集（每条返回 `{name, ok, detail}`）：
+ * 1. annotations 一致性：`destructive=true` 必须 `readOnly=false`；`readOnly=true` 时
+ *    `mutating(args)` 对常见写操作参数必须为 false；
+ * 2. schema 完整性：`type:object`、`required` ⊆ `properties`、工具与每个属性都要有非空 description；
+ * 3. 未知参数拒绝：只带 `{"__selfcheck_probe__":1}` 调 `validate()`，期望报错；
+ * 4. 结构化错误：`ToolResult.error(纯文本)` 必须被包成含 `code` 的 JSON 对象，结构化错误原样透传；
+ * 5. 受保护路径：`file` 对 `/system`、`/boot`、`/data/adb`、`/` 的 `delete`（不带 force）
+ *    必须在 `validate()` 阶段被拒；
+ * 6. 必填组合：`settings` 的非法 ns / 空 key、`job` 的缺 cmd / 非法 job_id 必须在 `validate()` 阶段被拒。
+ *
+ * 全部断言只走 [MimirTool.validate] 与纯数据检查，**从不调用 [MimirTool.call]**，因此零副作用。
+ * 拿不到 [ToolRegistry] 单例时，用公开构造函数重建一份目录（只读其 `catalog`）；
+ * 构造再失败才退化为静态工具清单，并在结果里注明 `catalog_source`。
+ */
+class SelfCheckTool : MimirTool {
+
+    override val name: String = "selfcheck"
+    override val description: String =
+        "在工具目录上跑可执行断言，检查 annotations 一致性、schema 完整性、未知参数拒绝、" +
+            "结构化错误、file 受保护路径与 settings/job 必填组合。只读、无副作用，不做任何真实操作；" +
+            "verbose=true 时返回全部条目，否则只返回失败项与计数。"
+    override val pkg: ToolPackage = ToolPackage.CORE
+    override val risk: RiskLevel = RiskLevel.SAFE
+    override val requiredCaps: Set<Cap> = emptySet()
+
+    override fun inputSchema(): JsonObject = buildJsonObject {
+        put("type", "object")
+        putJsonObject("properties") {
+            putJsonObject("verbose") {
+                put("type", "boolean")
+                put("description", "true=返回全部断言条目；false（默认）只返回失败项与计数")
+                put("default", false)
+            }
+        }
+    }
+
+    /**
+     * 未知参数拒绝：`call` 前的白名单在 ToolRegistry 里，工具自身的 validate 也必须兜住，
+     * 否则自检断言 3 会把自己判成失败。
+     */
+    override fun validate(args: JsonObject): String? {
+        val unknown = args.keys - setOf("verbose")
+        if (unknown.isNotEmpty()) return "未知参数：${unknown.joinToString(",")}（仅支持 verbose）"
+        return null
+    }
+
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        val verbose = args.booleanOrNull("verbose") ?: false
+        val (tools, source) = loadCatalog(ctx)
+        val results = mutableListOf<CheckResult>()
+
+        // 断言 1：annotations 一致性
+        tools.forEach { tool ->
+            results.add(assertCase("annotations:${tool.name}") {
+                if (tool.destructive && tool.readOnly) {
+                    return@assertCase "destructive=true 但 readOnly=true：破坏性工具不能声明为只读"
+                }
+                if (!tool.readOnly) return@assertCase null
+                val bad = PROBE_ARGS.firstOrNull { tool.mutating(it) }
+                if (bad != null) "readOnly=true，但 mutating() 对 ${bad} 返回 true" else null
+            })
+        }
+
+        // 断言 2：schema 完整性
+        tools.forEach { tool ->
+            results.add(assertCase("schema:${tool.name}") { checkSchema(tool) })
+        }
+
+        // 断言 3：未知参数拒绝（只调 validate，不执行）
+        tools.forEach { tool ->
+            results.add(assertCase("unknown_args:${tool.name}") {
+                val reason = tool.validate(UNKNOWN_ARGS)
+                if (reason.isNullOrBlank()) {
+                    "validate() 对未知参数返回 null：未知参数会被静默接受（call 前的白名单只在 ToolRegistry，工具自身契约没兜住）"
+                } else {
+                    null
+                }
+            })
+        }
+
+        // 断言 4：结构化错误兜底确实生效
+        results.add(assertCase("structured_error") {
+            val plain = ToolResult.error("__selfcheck_plain__")
+            if (!plain.isError) return@assertCase "ToolResult.error 没有把 isError 置为 true"
+            val plainObj = parseObject(plain.text)
+                ?: return@assertCase "纯文本错误没有被包成 JSON 对象：${plain.text.take(120)}"
+            val plainCode = (plainObj["code"] as? JsonPrimitive)?.content
+            if (plainCode.isNullOrBlank()) return@assertCase "兜底错误缺少 code 字段：${plain.text.take(120)}"
+            if (plainCode != "tool_error") return@assertCase "兜底错误的 code 不是 tool_error：$plainCode"
+
+            val structured = ToolResult.error(
+                buildJsonObject {
+                    put("code", "invalid_arguments")
+                    put("error", "selfcheck 结构化错误探针")
+                }.toString(),
+            )
+            val structuredObj = parseObject(structured.text)
+                ?: return@assertCase "结构化错误被包装成了非法 JSON：${structured.text.take(120)}"
+            val structuredCode = (structuredObj["code"] as? JsonPrimitive)?.content
+            if (structuredCode != "invalid_arguments") {
+                return@assertCase "结构化错误被二次包装，code 丢失：${structured.text.take(120)}"
+            }
+            null
+        })
+
+        // 断言 5：file 受保护路径必须在 validate 阶段被拒（P0-1 回归）
+        val fileTool = tools.firstOrNull { it.name == "file" }
+        PROTECTED_PATHS.forEach { path ->
+            results.add(assertCase("protected_path:$path") {
+                fileTool ?: return@assertCase "目录中没有 file 工具，无法断言受保护路径"
+                val probeArgs = buildJsonObject {
+                    put("op", "delete")
+                    put("path", path)
+                }
+                val reason = fileTool.validate(probeArgs)
+                if (reason.isNullOrBlank()) {
+                    "file.validate({op:delete, path:$path}) 返回 null：受保护路径没有被拦在签发令牌之前" +
+                        "（call() 里才拦，非法操作会先走一遍人审）"
+                } else {
+                    null
+                }
+            })
+        }
+
+        // 断言 6：必填组合
+        REQUIRED_CASES.forEach { case ->
+            results.add(assertCase("required:${case.label}") {
+                val tool = tools.firstOrNull { it.name == case.toolName }
+                    ?: return@assertCase "目录中没有工具 ${case.toolName}"
+                val reason = tool.validate(case.args)
+                if (reason.isNullOrBlank()) {
+                    "validate() 未拒绝非法组合 ${case.args}（tool=${case.toolName}）"
+                } else {
+                    null
+                }
+            })
+        }
+
+        val total = results.size
+        val failed = results.count { !it.ok }
+        val passed = total - failed
+        val text = buildJsonObject {
+            if (failed > 0) put("code", "selfcheck_failed")
+            put("ok", failed == 0)
+            put("passed", passed)
+            put("failed", failed)
+            put("total", total)
+            put("verbose", verbose)
+            put("catalog_source", source)
+            put("failures", buildJsonArray { results.filter { !it.ok }.forEach { add(it.toJson()) } })
+            if (verbose) {
+                put("entries", buildJsonArray { results.forEach { add(it.toJson()) } })
+            }
+        }.toString()
+        return if (failed > 0) ToolResult.error(text) else ToolResult.ok(text)
+    }
+
+    // ---- 断言实现 ----
+
+    private data class CheckResult(val name: String, val ok: Boolean, val detail: String) {
+        fun toJson(): JsonObject = buildJsonObject {
+            put("name", name)
+            put("ok", ok)
+            put("detail", detail.take(320))
+        }
+    }
+
+    private data class RequireCase(val label: String, val toolName: String, val args: JsonObject)
+
+    /** 单条断言：block 返回失败原因，null 表示通过；抛异常记为该条失败并带堆栈首行，不中断整轮。 */
+    private fun assertCase(name: String, block: () -> String?): CheckResult = try {
+        val reason = block()
+        if (reason == null) {
+            CheckResult(name, true, "通过")
+        } else {
+            CheckResult(name, false, reason)
+        }
+    } catch (t: Throwable) {
+        val frame = t.stackTrace.firstOrNull()?.toString() ?: "无堆栈"
+        CheckResult(name, false, "断言抛异常：${t.javaClass.simpleName}: ${t.message ?: ""} @ $frame")
+    }
+
+    private fun checkSchema(tool: MimirTool): String? {
+        val schema = tool.inputSchema()
+        val problems = mutableListOf<String>()
+        if (tool.description.isBlank()) problems.add("工具 description 为空")
+        val type = (schema["type"] as? JsonPrimitive)?.content
+        if (type != "object") problems.add("type 不是 object（实际：${type ?: "缺失"}）")
+        val properties = schema["properties"] as? JsonObject
+        if (properties == null) {
+            problems.add("缺少 properties 对象")
+        } else {
+            properties.forEach { (key, value) ->
+                val prop = value as? JsonObject
+                if (prop == null) {
+                    problems.add("属性 $key 不是对象")
+                    return@forEach
+                }
+                val desc = (prop["description"] as? JsonPrimitive)?.content
+                if (desc.isNullOrBlank()) problems.add("属性 $key 缺少 description")
+            }
+        }
+        val required = schema["required"] as? JsonArray
+        if (required != null) {
+            if (properties == null) {
+                problems.add("声明了 required 但没有 properties")
+            } else {
+                required.forEach { element ->
+                    val key = (element as? JsonPrimitive)?.content
+                    if (key.isNullOrBlank() || key !in properties) {
+                        problems.add("required 中的 ${key ?: element} 未在 properties 声明")
+                    }
+                }
+            }
+        }
+        return if (problems.isEmpty()) null else problems.joinToString("; ")
+    }
+
+    // ---- 工具目录 ----
+
+    /**
+     * 工具目录没有进程级单例（[ToolRegistry] 由 GatewayService 构造并持有），
+     * 这里用公开构造函数重建一份，只读取公开的 `catalog`，不改变任何东西。
+     */
+    private fun loadCatalog(ctx: ToolContext): Pair<List<MimirTool>, String> = try {
+        val registry = ToolRegistry(
+            ctx.appContext,
+            { ctx.backend },
+            { ToolPackage.entries.toSet() },
+            ctx.shell,
+        )
+        registry.catalog to "ToolRegistry.catalog"
+    } catch (t: Throwable) {
+        // 构造失败（例如签名变化）时退化到静态清单；清单与 ToolRegistry.catalog 同步维护。
+        FALLBACK_CATALOG to "fallback_static_list"
+    }
+
+    private fun parseObject(text: String): JsonObject? = try {
+        Json.parseToJsonElement(text) as? JsonObject
+    } catch (t: Throwable) {
+        null
+    }
+
+    // ---- 固定探针 ----
+
+    /** 断言 1 用的「常见写操作」参数集；只用于 mutating() 判定，不会执行。 */
+    private val PROBE_ARGS: List<JsonObject> by lazy {
+        listOf(
+            buildJsonObject { },
+            buildJsonObject {
+                put("op", "write")
+                put("path", "/sdcard/selfcheck-probe.txt")
+                put("data_b64", "aGk=")
+            },
+            buildJsonObject {
+                put("op", "put")
+                put("ns", "secure")
+                put("key", "selfcheck_probe")
+                put("value", "1")
+            },
+            buildJsonObject {
+                put("op", "start")
+                put("cmd", "true")
+            },
+            buildJsonObject {
+                put("op", "delete")
+                put("path", "/system")
+            },
+        )
+    }
+
+    private val UNKNOWN_ARGS: JsonObject = buildJsonObject { put("__selfcheck_probe__", 1) }
+
+    /**
+     * 断言 5 的受保护路径。`/boot` 不在 FileTool 当前 PROTECTED_PATHS 里，
+     * 保留它正是为了暴露「schema/文档承诺的受保护范围」与实现不一致的问题。
+     */
+    private val PROTECTED_PATHS = listOf("/system", "/boot", "/data/adb", "/")
+
+    private val REQUIRED_CASES = listOf(
+        RequireCase(
+            "settings:put:bogus_ns",
+            "settings",
+            buildJsonObject {
+                put("op", "put")
+                put("ns", "bogus")
+                put("key", "k")
+                put("value", "v")
+            },
+        ),
+        RequireCase(
+            "settings:put:empty_key",
+            "settings",
+            buildJsonObject {
+                put("op", "put")
+                put("ns", "secure")
+                put("key", "")
+            },
+        ),
+        RequireCase(
+            "job:start:missing_cmd",
+            "job",
+            buildJsonObject { put("op", "start") },
+        ),
+        RequireCase(
+            "job:kill:invalid_id",
+            "job",
+            buildJsonObject {
+                put("op", "kill")
+                put("job_id", "1;id")
+            },
+        ),
+    )
+
+    /**
+     * 静态退化的工具清单（与 ToolRegistry.catalog 同步维护）。
+     * 只在重建 registry 失败时使用，因此不含本工具自身；结果里会注明 `catalog_source`。
+     */
+    private val FALLBACK_CATALOG: List<MimirTool> = listOf(
+        DiagnoseTool,
+        ShellTool,
+        ShellRoTool,
+        LogcatTool,
+        PkgListTool,
+        PkgTool,
+        ScreenTool,
+        InputTool,
+        FileTool,
+        SettingsTool,
+        SuShellTool,
+        DownloadTool,
+        UiTool,
+        EnvTool,
+        JobTool,
+        ClipboardGetTool,
+        UndoTool,
+        ClipboardSetTool,
+        AppInfoTool,
+        ForwardTool,
+        CrashTool,
+        PerfTool,
+        ActivityTool,
+        MonkeyTool,
+        NetTool,
+        WaitTool,
+        McpAppsTool,
+    )
+}

@@ -48,11 +48,28 @@ object PrivilegedFs {
         return null
     }
 
-    /** 目录递归体积（KB→字节），失败返回 0。 */
-    suspend fun duBytes(ctx: ToolContext, path: String): Long = try {
-        val r = sh(ctx, "du -sk ${quote(path)} 2>/dev/null", 15_000)
-        (r.stdout.trim().split(Regex("\\s+")).firstOrNull()?.toLongOrNull() ?: 0L) * 1024
-    } catch (t: Throwable) {
-        0L
+    /**
+     * 目录递归体积（KB→字节）。
+     *
+     * 统计失败（超时/命令失败/输出不是数字）时返回 **-1**，而不是 0：
+     * 0 会被读成「空目录」，让审阅者低估一次目录删除的代价（尤其是 `/`）。
+     * 调用方必须把负数解释为「体积不可知」。
+     */
+    suspend fun duBytes(ctx: ToolContext, path: String): Long {
+        // 根目录的递归体积没有可信数字：`du -sk /` 会跨 /proc、/sys，通常超时或被跳过。
+        // 直接按「不可知」返回 -1，避免把 0 当成空目录交给审阅者。
+        val normalized = path.trim().replace(Regex("/+"), "/").trimEnd('/')
+        if (normalized.isEmpty()) return -1L
+        return try {
+            val r = sh(ctx, "du -sk ${quote(path)} 2>/dev/null", 15_000)
+            if (r.timedOut || r.busy || r.exitCode != 0) {
+                -1L
+            } else {
+                val kb = r.stdout.trim().split(Regex("\\s+")).firstOrNull()?.toLongOrNull()
+                if (kb == null || kb < 0L) -1L else kb * 1024
+            }
+        } catch (t: Throwable) {
+            -1L
+        }
     }
 }

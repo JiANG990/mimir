@@ -47,8 +47,9 @@ class ToolRegistry(
 
     /** 全部工具（含占位），UI 能力页与后续里程碑共用。 */
     val catalog: List<MimirTool> = listOf(
-        // 自检 1：任何后端下都可用（不依赖特权）
+        // 自检 2：任何后端下都可用（不依赖特权）
         DiagnoseTool,
+        SelfCheckTool,
         // 核心 5
         ShellTool,
         ShellRoTool,
@@ -167,13 +168,20 @@ class ToolRegistry(
 
         // 顺序必须是「校验 → 发令牌 → 执行」：先校验，避免非法参数白走一遍审批
         tool.validate(args)?.let { reason ->
+            // 约定：validate 可以用「错误码: 说明」指定结构化错误码（例如 file 的
+            // protected_path）；没有合法前缀时沿用 invalid_arguments。
+            val separator = reason.indexOf(':')
+            val prefix = if (separator > 0) reason.substring(0, separator) else ""
+            val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
+            val code = if (hasCode) prefix else "invalid_arguments"
+            val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
             val text = buildJsonObject {
-                put("code", "invalid_arguments")
+                put("code", code)
                 put("tool", tool.name)
-                put("error", reason)
+                put("error", message)
                 put("note", "参数校验未通过，未签发批准令牌")
             }.toString()
-            LogBus.warn("参数校验失败：${tool.name} / $reason", sourceIp, tool.name)
+            LogBus.warn("参数校验失败：${tool.name} / $message", sourceIp, tool.name)
             return ToolResult.error(text)
         }
 

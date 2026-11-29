@@ -1,6 +1,7 @@
 package io.github.jiang990.mimir.tools
 
 import android.util.Base64
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.log.LogBus
@@ -37,11 +38,73 @@ object FileTool : MimirTool {
     private const val MAX_READ_BYTES = 1024 * 1024
     private const val MAX_LIST = 2000
 
-    /** 删除这些路径必须先显式 force，避免一条命令清掉整机。 */
-    private val PROTECTED_PATHS = setOf(
-        "/", "/system", "/system_root", "/vendor", "/product", "/apex", "/data", "/data/adb",
+    /**
+     * 删除这些路径（及其下所有内容）必须先显式 force，避免一条命令清掉整机。
+     *
+     * 判定是「规范化后等于或位于其下」，所以 `/system/bin` 被 `/system` 覆盖、
+     * `/data/user/0` 与 `/data/system` 被 `/data` 覆盖。根路径 `/` 只做精确匹配：
+     * 任何绝对路径都在 `/` 之下，若也按前缀处理会把普通删除全部拦死。
+     */
+    private val PROTECTED_PATHS = listOf(
+        "/", "/system", "/system_root", "/vendor", "/product", "/apex", "/odm",
+        "/boot", "/proc", "/dev", "/dev/block",
+        "/data", "/data/adb", "/data/system", "/data/user/0",
+        "/efs", "/persist", "/metadata", "/init.rc",
         "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt",
     )
+
+    /**
+     * 受保护路径下的可写例外：命中这些目录（或其子路径）时不做受保护判定。
+     *
+     * 必须放在前缀判定之前：`/data/local/tmp` 位于被保护的 `/data` 之下，
+     * 但它是 shell 用户的常规临时目录，`file delete /data/local/tmp/x` 属于正常用法。
+     * 例外只放行精确的子路径，不会顺带放行 `/data/local/other`。
+     */
+    private val WRITABLE_EXCEPTIONS = listOf(
+        "/data/local/tmp",
+    )
+
+    /** 规范化：合并重复斜杠、去掉 `.`、折叠 `..`、去掉结尾斜杠。 */
+    private fun normalizePath(raw: String): String {
+        val collapsed = raw.trim().replace(Regex("/+"), "/")
+        val stack = ArrayDeque<String>()
+        for (part in collapsed.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> {
+                    if (stack.isNotEmpty()) stack.removeLast()
+                }
+                else -> stack.addLast(part)
+            }
+        }
+        return if (stack.isEmpty()) "/" else "/" + stack.joinToString("/")
+    }
+
+    private fun isWritableException(normalized: String): Boolean =
+        WRITABLE_EXCEPTIONS.any { allowed ->
+            normalized == allowed || normalized.startsWith("$allowed/")
+        }
+
+    /** 受保护路径判定：规范化后做前缀归属判断，可写例外优先放行。 */
+    private fun isProtectedPath(normalized: String): Boolean {
+        if (isWritableException(normalized)) return false
+        return PROTECTED_PATHS.any { guarded ->
+            normalized == guarded || (guarded != "/" && normalized.startsWith("$guarded/"))
+        }
+    }
+
+    private fun forceRequested(args: JsonObject): Boolean = args.booleanOrNull("force") == true
+
+    private fun protectedPathError(path: String, normalized: String, identity: String): ToolResult =
+        ToolResult.error(
+            buildJsonObject {
+                put("code", "protected_path")
+                put("path", path)
+                put("normalized_path", normalized)
+                put("error", "这是系统关键路径，已拦截；确实要删请显式传 force:true")
+                put("identity", identity)
+            }.toString(),
+        )
 
     override fun mutating(args: JsonObject): Boolean {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
@@ -57,6 +120,16 @@ object FileTool : MimirTool {
         val path = args.stringOrNull("path")?.trim()
         if (path.isNullOrBlank()) return "缺少参数 path"
         if (op == "write" && args.stringOrNull("data_b64") == null) return "write 需要参数 data_b64"
+        if (op == "delete") {
+            // 必须在签发批准令牌之前拦下：否则审阅者会先收到一条「删除 /system」的申请，
+            // 批准后才被 call() 拒绝，受保护路径的承诺就失效了。
+            val normalized = normalizePath(path)
+            if (isProtectedPath(normalized) && !forceRequested(args)) {
+                // 「protected_path:」前缀由 ToolRegistry 识别为结构化错误码
+                return "protected_path: 拒绝删除系统关键路径 $normalized；" +
+                    "该路径属于受保护范围（判定发生在签发批准令牌之前），确实要删请显式传 force:true"
+            }
+        }
         return null
     }
 
@@ -90,7 +163,7 @@ object FileTool : MimirTool {
             }
             putJsonObject("force") {
                 put("type", "boolean")
-                put("description", "delete 时允许删除系统关键路径（/system、/data/adb 等），默认 false")
+                put("description", "delete 时允许删除系统关键路径（/system、/boot、/data/adb 等），默认 false；强制执行时返回 code=protected_path_forced")
             }
         }
         put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
@@ -293,16 +366,11 @@ object FileTool : MimirTool {
 
     private suspend fun delete(ctx: ToolContext, path: String, args: JsonObject): ToolResult {
         val identity = whoami(ctx)
-        val normalized = path.trimEnd('/').ifEmpty { "/" }
-        if (normalized in PROTECTED_PATHS && args.stringOrNull("force")?.toBoolean() != true) {
-            return ToolResult.error(
-                buildJsonObject {
-                    put("code", "protected_path")
-                    put("path", path)
-                    put("error", "这是系统关键路径，已拦截；确实要删请显式传 force:true")
-                    put("identity", identity)
-                }.toString(),
-            )
+        val normalized = normalizePath(path)
+        val forced = forceRequested(args)
+        // 二次防线：validate() 已经在签发令牌前拦过；直接调用 call() 的入口仍然安全
+        if (isProtectedPath(normalized) && !forced) {
+            return protectedPathError(path, normalized, identity)
         }
         val st = ctx.shell.run("stat -c '%F' ${quote(path)} 2>&1", 8_000)
         if (st.exitCode != 0 || st.stdout.isBlank()) return failure("delete", path, st, identity)
@@ -316,6 +384,11 @@ object FileTool : MimirTool {
                 put("deleted", true)
                 put("was_dir", isDir)
                 put("identity", identity)
+                if (isProtectedPath(normalized) && forced) {
+                    // 强制放行要留在结果里，审阅/事后审计能看到这不是普通删除
+                    put("code", "protected_path_forced")
+                    put("note", "目标是系统关键路径，本次由调用方显式传 force:true 强制删除；操作不可回滚")
+                }
             }.toString(),
         )
     }

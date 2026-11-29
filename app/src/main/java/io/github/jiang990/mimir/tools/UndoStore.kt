@@ -2,6 +2,7 @@ package io.github.jiang990.mimir.tools
 
 import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -113,15 +114,31 @@ object UndoStore {
                             isDir -> PrivilegedFs.duBytes(ctx, path)
                             else -> PrivilegedFs.size(ctx, path)
                         }
+                        // duBytes/size 返回负数 = 统计不可知（例如 du / 超时或跳过），不能报成 0 字节
+                        val sizeUnknown = exists && bytes < 0L
                         buildJsonObject {
                             put("operation", if (isDir) "删除目录（不可回滚）" else "删除文件")
                             put("path", path)
                             put("exists", exists)
                             put("is_dir", isDir)
-                            put("size_bytes", bytes)
+                            if (sizeUnknown) {
+                                put("size_bytes", JsonNull)
+                                put("size_unknown", true)
+                            } else {
+                                put("size_bytes", bytes.coerceAtLeast(0L))
+                            }
                             // 目录删除无法整体快照，不能给审阅者 reversible:true 的错觉
                             put("reversible", !isDir)
-                            if (isDir) put("rollback_limitation", "目录不可整体快照（当前 $bytes 字节），删除后无法恢复")
+                            if (isDir) {
+                                put(
+                                    "rollback_limitation",
+                                    if (sizeUnknown) {
+                                        "目录不可整体快照（体积未能统计，可能非常大），删除后无法恢复"
+                                    } else {
+                                        "目录不可整体快照（当前 $bytes 字节），删除后无法恢复"
+                                    },
+                                )
+                            }
                         }
                     }
                     else -> null
