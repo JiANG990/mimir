@@ -31,6 +31,24 @@ object ShellTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.SHELL)
 
+    /**
+     * 参数校验必须发生在签发批准令牌之前。
+     *
+     * `shell` 与 `su_shell` 是同一类工具（以特权身份执行任意命令），校验必须对齐：
+     * 空串、纯空白、类型错（`cmd: null` / `cmd: 123`）都要在这里拒掉，
+     * 否则审阅者会收到一条 `preview.cmd:""` 的白板申请，只能靠肉眼猜要执行什么。
+     */
+    override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
+        val raw = args["cmd"]
+        if (raw == null || raw is JsonNull) return "invalid_arguments: 缺少参数 cmd（不能为空）"
+        if (raw !is JsonPrimitive || !raw.isString) {
+            return "invalid_arguments: cmd 需为字符串（当前为 ${raw::class.simpleName?.lowercase() ?: "其它类型"}）"
+        }
+        if (raw.content.isBlank()) return "invalid_arguments: 缺少参数 cmd（不能为空）"
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
