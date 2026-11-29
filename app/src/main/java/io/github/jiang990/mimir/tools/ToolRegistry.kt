@@ -272,6 +272,24 @@ class ToolRegistry(
                         )
                     }
                 }
+                // 杀一个已经结束的任务同样没有可批准的动作：卡片会让人误以为还有进程要终止。
+                // 与 delete_noop 同款短路，结果由 JobStore 的真实状态如实给出。
+                if (tool.name == "job" && args.stringOrNull("op")?.trim()?.lowercase() == "kill") {
+                    val jobId = args.stringOrNull("job_id").orEmpty().trim()
+                    val snap = if (jobId.isBlank()) null else JobStore.status(jobId)
+                    if (snap != null && snap.state != "running") {
+                        return ToolResult.error(
+                            buildJsonObject {
+                                put("code", "job_not_running")
+                                put("tool", "job")
+                                put("job_id", snap.id)
+                                put("state", snap.state)
+                                snap.exitCode?.let { put("exit_code", it) }
+                                put("note", "job 已结束（${snap.state}），没有进程需要终止，未签发批准令牌")
+                            }.toString(),
+                        )
+                    }
+                }
                 // 顺序必须是「状态预检 → 发令牌」：令牌只是 arguments 的摘要，同一组参数
                 // 恒等；若先 issue，撤销点前提已失效也会拿到一张 approval_required 卡片。
                 UndoStore.preflight(preflightCtx, tool, args)?.let { return ToolResult.error(it) }

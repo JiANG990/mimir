@@ -302,9 +302,12 @@ object UndoStore {
                 }
                 "job" -> buildJsonObject {
                     put("operation", "后台任务 $op")
-                    // 命令原文属于审批回显，走 ApprovalBinding 的同一套摘要政策
-                    put("cmd_len", JsonPrimitive(args.stringOrNull("cmd")?.length ?: 0))
-                    put("cmd_preview", JsonPrimitive("（内容不回显）"))
+                    // 只有 start 有命令可摘要；kill 的 cmd 字段恒为 0 长度，
+                    // 挂在卡片上会让人误以为要终止某个命令串。
+                    if (op == "start") {
+                        put("cmd_len", JsonPrimitive(args.stringOrNull("cmd")?.length ?: 0))
+                        put("cmd_preview", JsonPrimitive("（内容不回显）"))
+                    }
                     put("reversible", false)
                     put("rollback_limitation", "已启动的命令无法回滚其副作用；kill 只能终止进程")
                 }
