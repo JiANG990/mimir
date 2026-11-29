@@ -200,7 +200,7 @@ class ToolRegistry(
             // note 必须与 code 语义一致：job_not_found / not_found 是「对象不存在」，
             // 说成「参数校验未通过」会误导调用方去改参数或找授权
             val note = when {
-                code != "invalid_arguments" -> "前置检查未通过（$code），未签发批准令牌"
+                code != "invalid_arguments" -> "前置检查未通过（$code），本次调用未执行"
                 tool.readOnly -> "参数校验未通过，未执行"
                 else -> "参数校验未通过，未签发批准令牌"
             }

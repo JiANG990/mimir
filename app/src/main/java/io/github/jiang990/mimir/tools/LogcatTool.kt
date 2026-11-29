@@ -130,7 +130,8 @@ object LogcatTool : MimirTool {
                 buildJsonObject {
                     put("lines_returned", 0)
                     put("total_lines", 0)
-                    put("truncated", separatorCount > 0)
+                    put("truncated", false)
+                    put("separators_dropped", separatorCount)
                     if (separatorCount > 0) {
                         put("note", "缓冲区分隔行（--------- beginning of ...）不计入 lines，已从响应中去掉")
                     }
@@ -149,14 +150,24 @@ object LogcatTool : MimirTool {
         }
         val byteCut = returned < selected.size
         // 任何形式的裁切都要显式声明：行数裁切、去掉分隔行、字节预算截断。
-        val truncated = lineCut || byteCut || separatorCount > 0
+        // truncated 只表示「返回的行数少于本次读到的记录数」。
+        // 去掉 buffer 分隔行不算截断：它们不是日志记录，标成截断会让
+        // returned == total 时也报 truncated:true（上一版就是这个错误）。
+        val truncated = lineCut || byteCut
         // full_output_path 保存裁切前的原文（过滤之后、行裁切之前），含分隔行。
         val fullPath = if (truncated) spill(ctx, filtered) else null
         val text = buildJsonObject {
             put("lines_returned", returned)
+            // 这是本次 logcat 读取窗口里的记录数，不是设备日志总量；命名保留以兼容，
+            // 语义写在 note 里，避免调用方当成「全量日志行数」
             put("total_lines", allLines.size)
+            put("total_lines_scope", "read_window")
             put("truncated", truncated)
             if (truncated) put("truncated_reason", truncatedReason(lines, lineCut, byteCut, separatorCount))
+            if (separatorCount > 0) {
+                put("separators_dropped", separatorCount)
+                put("note", "已去掉 $separatorCount 行 logcat 缓冲区分隔行（--------- beginning of …），不计入 lines 也不计为截断")
+            }
             if (separatorCount > 0) {
                 put("note", "缓冲区分隔行（--------- beginning of ...）不计入 lines，已从响应中去掉")
             }

@@ -86,7 +86,7 @@ object WaitTool : MimirTool {
             until.startsWith("package:") -> {
                 val value = until.removePrefix("package:").trim()
                 if (value.isEmpty()) return "invalid_arguments: until 缺少包名：$until"
-                if (!PACKAGE_PATTERN.matches(value)) return "invalid_arguments: until 的包名非法：$value"
+                if (PackageNames.validate(value) != null) return "invalid_arguments: until 的包名非法：$value"
             }
             until.startsWith("log:") -> {
                 val value = until.removePrefix("log:")
@@ -132,8 +132,10 @@ object WaitTool : MimirTool {
                 kind = "package"
                 value = until.removePrefix("package:").trim()
                 if (value.isEmpty()) return@withContext invalidArgument("until 缺少包名：$until")
-                if (!PACKAGE_PATTERN.matches(value)) {
-                    return@withContext invalidArgument("until 的包名非法：$value")
+                if (PackageNames.validate(value) != null) {
+                    if (PackageNames.validate(value) != null) {
+                        return@withContext invalidArgument("until 的包名非法：$value")
+                    }
                 }
             }
             until.startsWith("log:") -> {
