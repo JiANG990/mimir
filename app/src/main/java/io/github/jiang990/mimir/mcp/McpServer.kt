@@ -122,7 +122,9 @@ class McpServer(
 
         val result = registry.call(tool, arguments, sourceIp)
         // tools/call 成功执行后计数 +1（在生成 JSON-RPC 响应之前写入）
-        if (!result.isError) GatewayState.callCount.update { it + 1 }
+        // 调用次数统计所有调用：之前只在成功时加，参数校验失败的请求全都不计数，
+        // 于是「明明有调用却显示 0」（schema 扫描/错误探针就是这种情况）
+        GatewayState.callCount.update { it + 1 }
         return buildJsonObject {
             put("content", buildJsonArray {
                 add(buildJsonObject {

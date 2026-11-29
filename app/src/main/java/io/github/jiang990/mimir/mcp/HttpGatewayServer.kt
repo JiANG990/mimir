@@ -444,9 +444,6 @@ class HttpGatewayServer(
     }
 
     private fun handleConnection(client: Socket) {
-        // 连接计数必须配平：只加不减会让状态页与诊断数字越来越离谱
-        var countedInternally = false
-        var countedExternally = false
         try {
             // 读超时，避免空闲连接长期占线程
             runCatching { client.soTimeout = 10_000 }
@@ -457,10 +454,8 @@ class HttpGatewayServer(
             val internal = isInternalProbe(client, ip)
             if (internal) {
                 GatewayState.internalConnectionCount.value += 1
-                countedInternally = true
             } else {
                 GatewayState.connectionCount.value += 1
-                countedExternally = true
                 GatewayState.lastPeer.value = ip
             }
             GatewayState.lastAcceptElapsedMs.value = SystemClock.elapsedRealtime()
@@ -487,8 +482,8 @@ class HttpGatewayServer(
             LogBus.warn("连接处理异常：${errText(t)}")
         } finally {
             runCatching { client.close() }
-            if (countedInternally) GatewayState.internalConnectionCount.update { (it - 1).coerceAtLeast(0) }
-            if (countedExternally) GatewayState.connectionCount.update { (it - 1).coerceAtLeast(0) }
+            // connectionCount / internalConnectionCount 是累计值，不在连接关闭时递减：
+            // 状态页曲线与「累计 N 次」都依赖它，归零会把历史抹掉
         }
     }
 
