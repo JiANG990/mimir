@@ -1,11 +1,21 @@
 # Mimir — Android 整机 MCP 网关 设计文档
 
-- 英文名：Heimdall
-- 包名：`io.github.jiang990.mimir`
-- 命名由来：Bifrost 是北欧神话的彩虹桥，Heimdall 是守在桥头看着九界的那一位。本篇网关就是「守在这台安卓机器桥头、看护并操控整机」的那一位。
-
-版本：v1.3（局域网限定 + Root/Shizuku 双后端 + 22 工具）
-日期：2026-11-28
+> **现状勘误（优先于下文）**：本文件大量章节写于早期（v1.3，22 工具），与当前实现不一致的地方以本清单为准，细节看代码与 [README](../README.md)。
+>
+> - 项目中文名 **Mimir**，不再使用 Heimdall / Bifrost 的命名叙述。
+> - 工具 **28 个**，分 `core` / `dev` / `debug` / `apps` 四个能力包；默认开启 core、dev、apps，`debug` 默认关闭。
+> - 后端只有 **Root（libsu）** 与 **Shizuku**，启动时自动选优，都没有时进入受限档；**ADB 后端已废弃**（设备侧没有 adb server）。下文所有 ADB 相关章节、优先级 `Root > Shizuku > ADB > 受限`、M6「ADB 后端」里程碑均不再成立。
+> - 传输是**手写 HTTP/1.1**（`android.system.Os` AF_INET socket），不是 Ktor；`GET /health` + `POST /mcp` + `DELETE /mcp`。
+> - `forward` 不再依赖 `adb forward`，改为**设备侧 socat TCP 代理**：默认只 bind `127.0.0.1`，`allow_lan:true` 才对局域网开放；设备上没有 socat 时返回 `socat_not_available`，不伪造成功。
+> - 参数校验分三层：网关层 `SchemaGuard`（按 `inputSchema` 校验 required/type/enum/minimum/maximum/minLength/maxLength，支持 `x-error-hint`）→ 各工具 `validate()`（业务语义）→ 执行，全部发生在签发批准令牌之前。
+> - 路径参数统一走 `PathPolicy`（整树保护 / 仅自身保护 / 可写例外 `/data/local/tmp` / 畸形路径识别），`file` 与 `download` 共用。
+> - 命令串长度统一 `CmdArgs.MAX_CMD_CHARS = 65536`，`shell` / `su_shell` / `job` 共用。
+> - 撤销链路：`UndoStore` 快照 24 小时 TTL，`reversible` 由快照是否真的落盘算出，`undo apply` 在签发令牌前做 `preflight` 状态比对（不符返回 `undo_stale`，不消耗撤销点）。
+> - 新增只读工具 `shell_ro`、`pkg_list`、`selfcheck`；`selfcheck` 把 schema 声明变成可执行断言跑一遍全工具。
+> - 应用内可检查 GitHub Releases 并直接升级（OTA）。
+> - 下文提到的 M6 ADB、M7 无障碍/录屏、M8 SSE 与 artifact 句柄、M9 BLE 均未开始。
+>
+> 包名：`io.github.jiang990.mimir`。当前实现版本 0.10.1（`versionCode 68`）。
 
 ---
 

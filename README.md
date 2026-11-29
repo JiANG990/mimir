@@ -1,79 +1,48 @@
 # Mimir
 
-Android 整机 MCP 网关：在手机上常驻一个局域网 HTTP MCP 服务器，把 shell、日志、截图、输入等整机能力暴露给局域网内的 MCP 客户端（例如 iPhone 上的 Claude Code / MCP 客户端），用于「远程开发 Android App」的闭环。
+**Android 整机 MCP 网关**：在手机上常驻一个局域网 HTTP MCP 服务器，把整机能力（shell、文件、应用、截图、输入、日志、崩溃现场）暴露给任意 MCP 客户端，让 AI 直接完成「装 → 跑 → 看 → 修」的闭环。
 
-> **本项目由 AI 编写与维护。** 代码、设计文档、提交记录与发布产物均由 AI 代理生成，人类只负责提需求、评审和真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
+> 本项目由 AI 编写与维护。代码、文档、提交记录与发布产物均由 AI 参与产出，人类负责提需求、评审与真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
-> 本仓库当前是 **M2**：前台服务 + 手写 HTTP/1.1 MCP 服务 + 传输/安全三层中间件 + Root 后端 + **22 个可用工具**。完整设计见 [docs/design.md](docs/design.md)。
+当前版本 **0.10.1**（快照 `versionCode 68`）。协议为 MCP `2025-06-18`，Streamable HTTP，端点 `POST /mcp`。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)。
 
-## M1 已实现
+## 特性
 
-- `GatewayService` 前台服务（`specialUse`、`START_STICKY`、partial wakelock），启动/停止、开机 best-effort 恢复
-- 手写 HTTP/1.1 传输（`android.system.Os` AF_INET socket，非 Ktor）：`GET /health` + `POST /mcp`，Streamable HTTP 语义，实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `resources/list` / `resources/read` / `ping`
-- `Mcp-Session-Id` 会话（30 分钟过期、最多 32 个、重置令牌清空全部会话）
-- 安全三层：网段白名单（TCP peer address，不读 `X-Forwarded-For`，未命中 403 无 body）→ 限速 60 req/min/IP → Bearer 令牌（Keystore AES-GCM 加密存储、常量时间比较）；连续 5 次 401 冷却 10 分钟（期间 403）
-- 特权后端：Root（libsu，uid 0）自动探测；Shizuku 为 M5 占位；无特权降级受限档
-- 工具：`diagnose` 自检 + 21 个能力工具全部可用（见下方工具表）
-- 资源：`mimir://self` —— Mimir 对自身状态的实时陈述（监听、accept 线程、计数、后端、白名单、最近错误）
-- Compose 三页：状态 / 令牌与连接信息 / 日志；日志脱敏（`key`/`password`/`token` → `***`，参数截断 200 字符）
+- **整机能力**：28 个工具，分 `core` / `dev` / `debug` / `apps` 四个能力包，按需开启，默认不把上下文塞满。
+- **两种特权后端**：Root（libsu，uid 0）与 Shizuku（uid 2000），启动时自动选优；都没有时进入受限档，只保留不需要特权的工具。
+- **写操作审批**：校验 → 签发批准令牌 → 人工确认 → 执行，令牌与 arguments 摘要绑定，有效期 5 分钟，参数改动即失效。
+- **三层参数校验**：网关层 `SchemaGuard` 按 `inputSchema` 校验 `required` / `type` / `enum` / 值域 / 长度，再交给各工具 `validate()` 做业务语义校验，最后才执行；全部发生在签发令牌之前。
+- **统一路径策略**：`PathPolicy` 集中管理受保护路径与可写例外，`file` 与 `download` 共用，畸形路径在审批前就被识别。
+- **可撤销**：`UndoStore` 为写操作落快照，保留 24 小时；`undo apply` 在签发令牌前做状态比对，状态不符返回 `undo_stale`，不消耗撤销点。
+- **服务端裁剪**：`dumpsys`、`logcat`、崩溃栈、截图与 UI 树都有明确上限，绝不把几 MB 原文塞进模型上下文。
+- **自检工具**：`selfcheck` 把 schema 声明变成可执行断言跑一遍全工具，任何「声明与实现脱节」都能当场暴露。
+- **应用内更新**：可检查 GitHub Releases 并直接下载安装新版本。
+- **MIT 许可**，构建统一在 GitHub Actions 完成，产物发布到 Releases。
 
-## 目录结构
+## 快速开始
 
-```
-mimir/
-├── app/src/main/java/io/github/jiang990/mimir/
-│   ├── MainActivity.kt
-│   ├── MimirApp.kt                 # Application：DataStore / TokenStore / libsu 初始化
-│   ├── ui/                        # Compose 三页
-│   ├── service/                   # GatewayService、BootReceiver
-│   ├── mcp/                       # JsonRpc、McpServer、SessionStore、HttpGatewayServer
-│   ├── security/                  # TokenStore、IpWhitelist、RateLimiter、Redactor
-│   ├── privilege/                 # PrivBackend、Root/Shizuku/Restricted、BackendManager
-│   ├── shell/                     # ShellRunner（懒加载、超时、串行化、异常归一）
-│   ├── tools/                     # ToolRegistry + 每个工具一个文件
-│   ├── settings/                  # DataStore 设置
-│   ├── log/                       # 内存日志
-│   ├── net/                       # 局域网 IP 探测（仅用于展示）
-│   └── state/                     # 服务 → UI 的共享 StateFlow
-├── docs/design.md
-└── .github/workflows/build.yml
-```
+### 1. 安装
 
-## 构建
-
-本机（手机上的 proot Ubuntu）**没有 Android SDK，不编译**；构建统一走 GitHub Actions。
-
-- CI：push 到 `main` 或手动触发 `build` workflow，产物为 `mimir-debug-apk` artifact（可在 Actions 页下载）。
-- 本地构建（有 Android SDK 的机器）：
+从 [GitHub Releases](https://github.com/JiANG990/mimir/releases) 下载最新 APK 安装；也可以自行从 Actions 的 `mimir-debug-apk` artifact 取构建产物。安装时需允许「安装未知来源应用」。
 
 ```bash
-export ANDROID_HOME=$HOME/Android/Sdk
-gradle assembleDebug        # 仓库不提交 wrapper jar，用 Gradle 8.9+ 命令行
+adb install -r mimir-debug.apk
 ```
 
-要求：JDK 17、Android SDK Platform 35、Build-Tools 35.x。AGP 8.7.3 / Kotlin 2.0.21 / Compose BOM 2024.10.00。
+### 2. 启动网关
 
-## 安装
-
-```bash
-adb install -r app-debug.apk
-```
-
-或把 APK 传到手机后直接点开安装（需允许「安装未知应用」）。
-
-## 使用
-
-1. 打开 App，授予通知权限；
+1. 打开 App，授予通知权限（前台服务需要）；
 2. Root 设备会弹一次 su 授权（KernelSU / Magisk），授权后状态页显示「当前后端 Root」；
-3. 点「状态」页开关启动网关。默认**仅本机**监听 `127.0.0.1:8848`；
-4. 在「令牌」页：
-   - 复制令牌 / 复制 MCP 客户端配置；
-   - 需要 iPhone 连接时，把「监听范围」切到局域网（`0.0.0.0:8848`），并在「网段白名单」里加当前 WiFi 网段（如 `192.168.31.0/24`），保存后立即生效（监听档位变化会自动重启 HTTP）。
-5. 白名单为空时，局域网请求一律 403；回环地址默认免检（可在页面关闭）。
+3. 在「状态」页启动网关。默认**仅本机**监听 `127.0.0.1:8848`；
+4. 需要其他设备连接时，把「监听范围」切到局域网（`0.0.0.0:8848`），并在「网段白名单」加入当前 WiFi 网段（如 `192.168.31.0/24`），保存后立即生效。白名单为空时局域网请求一律 403；回环地址默认免检。
 
-### MCP 客户端配置示例
+### 3. 取得令牌
 
-把 `<手机IP>`、`<token>` 换成实际值（App「令牌」页可一键复制）：
+「令牌」页可复制 Bearer 令牌与 MCP 客户端配置。令牌 256 bit 随机、Base64URL 无填充，经 Android Keystore AES-256-GCM 加密后落盘；重置令牌会同时清空全部会话。
+
+### 4. 配置 MCP 客户端
+
+把 `<手机IP>` 与 `<token>` 换成实际值：
 
 ```json
 {
@@ -89,77 +58,160 @@ adb install -r app-debug.apk
 }
 ```
 
-### curl 手动验证
+### 5. curl 自检
 
 ```bash
-# 1. initialize：响应头里会返回 Mcp-Session-Id
+# initialize：响应头返回 Mcp-Session-Id
 curl -i -s http://127.0.0.1:8848/mcp \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 
-# 2. tools/list（把 <sid> 换成上一步响应头里的 Mcp-Session-Id）
+# tools/list
 curl -s http://127.0.0.1:8848/mcp \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
   -H 'Mcp-Session-Id: <sid>' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 
-# 3. tools/call
+# tools/call
 curl -s http://127.0.0.1:8848/mcp \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
   -H 'Mcp-Session-Id: <sid>' \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell","arguments":{"cmd":"id","timeout_ms":5000}}}'
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell_ro","arguments":{"cmd":"id"}}}'
 ```
 
-通知 `notifications/initialized` 返回 HTTP 202 空 body；无效/过期会话返回 404（客户端应重新 `initialize`）。
+`notifications/initialized` 返回 HTTP 202 空 body；`DELETE /mcp` 结束会话；会话过期或已删除返回 404，客户端应重新 `initialize`。`GET /health` 不需要令牌，用于探活。
 
-## 工具状态（M2）
+## 工具一览
 
-| 工具 | 能力包 | 风险 | 说明 |
-|---|---|---|---|
-| `diagnose` | core | safe | 自检，不需要特权，后端失联时也能答 |
-| `shell` | core | dangerous | 以特权后端身份执行命令（Root=uid 0 / Shizuku=uid 2000）|
-| `logcat` | core | safe | 读日志，支持按行数/过滤/pid |
-| `pkg` | core | sensitive | list/install（支持 url）/uninstall/stop/disable/enable/clear |
-| `screen` | core | sensitive | 截图，返回路径与尺寸，不回 base64 |
-| `input` | core | sensitive | tap/swipe/text/key；非 ASCII 文本请改走 `clipboard_set` |
-| `file` | dev | dangerous | read/write/list/stat/delete，单次读取上限 64 KiB |
-| `settings` | dev | sensitive | system/secure/global 的 get/put |
-| `su_shell` | dev | dangerous | 仅 Root 后端，可指定 cwd |
-| `download` | dev | sensitive | 从 URL 下载，支持 sha256 校验 |
-| `ui` | dev | sensitive | `uiautomator dump` 出节点树 |
-| `env` | dev | safe | SDK/ABI/屏幕密度/locale/机型等环境事实 |
-| `job` | dev | sensitive | 异步长命令，返回 job_id 轮询 |
-| `clipboard_get` | dev | sensitive | 读剪贴板（只读，Android 10+ 仅前台可读） |
-| `clipboard_set` | dev | sensitive | 写剪贴板（需批准）；中文输入只能靠它 |
-| `undo` | dev | sensitive | 列出/执行撤销点；file 写删、settings put、pkg disable 可回滚，uninstall 明确标 reversible:false |
-| `app_info` | dev | safe | 版本/签名/ABI/权限 |
-| `forward` | dev | sensitive | 仅 `list`（本机监听表）；`add/remove` 需电脑侧 adb，如实返回不支持 |
-| `crash` | debug | sensitive | dropbox / anr / tombstone 崩溃摘要，服务端裁剪 |
-| `perf` | debug | sensitive | mem / gfx / cpu / threads 采样摘要 |
-| `activity` | debug | sensitive | 当前 Activity / 窗口 / 焦点 |
-| `monkey` | debug | dangerous | 限制单包、拒绝系统应用、事件数上限 1000 |
-| `net` | apps | sensitive | 只读：links / routes / dns / conns；每条都带 `source` 与 `degraded`，拿不到真实数据时显式标记而不是返回空值 |
-| `wait` | apps | safe | 等端口/包/日志正则，命中即返回 |
-| `mcp_apps` | apps | safe | 已发现的 App MCP 端点（代理路由后续版本提供）|
+工具只在「后端具备所需能力 + 所属能力包已开启」时出现在 `tools/list`；看不到就是当前真做不了。
 
-所有工具都做了服务端裁剪：`dumpsys`、`logcat`、崩溃栈只回关键行，不会把整段原文塞给模型。
+### core（核心，默认开启）
 
-默认只启用 `core` 能力包；能力包开关的 UI 在后续版本（`SettingsStore.setEnabledPackages` 已就绪）。
+| 工具 | 作用 | 风险 |
+|---|---|---|
+| `diagnose` | 自述运行状态：监听、accept 线程、计数、后端、白名单、最近错误 | safe |
+| `selfcheck` | 把 schema 声明变成可执行断言跑全工具，只读无副作用 | safe |
+| `shell` | 以特权后端身份执行命令（Root=uid 0 / Shizuku=uid 2000） | dangerous |
+| `shell_ro` | 只读查询：白名单校验 + 拒绝管道/重定向/状态改写子命令，无需批准 | safe |
+| `logcat` | 读最近日志，支持行数、关键字、pid 过滤 | safe |
+| `pkg_list` | 列出已安装应用（系统/第三方、启用状态、版本、APK 路径） | safe |
+| `pkg_manage` | 安装（本地路径或 URL）/卸载/停止/禁用/启用，`clear` 会擦数据 | dangerous |
+| `screen` | 截图，返回文件路径与宽高，不回 base64；`scale` 须在 0.1–1.0 | sensitive |
+| `input` | 注入点击/滑动/ASCII 文本/按键；非 ASCII 文本用 `clipboard_set` + 粘贴 | sensitive |
 
-## 安全说明
+### dev（开发，默认开启）
 
-- **白名单只认 TCP peer address**：`X-Forwarded-For` / `X-Real-IP` 完全不参与判定；未命中返回 403 且无响应体。
-- **令牌**：256-bit 随机、Base64URL 无填充；Android Keystore AES-256-GCM 加密后落 DataStore；比较用 `MessageDigest.isEqual`（常量时间）；重置即清空全部会话。
-- **限速**：每 IP 60 req/min 滑动窗口；连续 5 次 401 冷却 10 分钟，冷却期间 403 并记红日志。
-- **明文 HTTP**：v1 明确不做 TLS（见 `network_security_config.xml` 注释），安全性由上述三层兜底；仅在可信局域网使用，不要暴露到公网。
-- **日志脱敏**：工具参数中敏感字段替换 `***`，其余截断 200 字符；不记录令牌明文。
+| 工具 | 作用 | 风险 |
+|---|---|---|
+| `file` | read/write/list/stat/delete，单次读写上限 1 MiB，受保护路径需 `force` | sensitive |
+| `settings` | 读写 `system` / `secure` / `global` 命名空间 | sensitive |
+| `su_shell` | 仅 Root 后端，以 uid 0 执行，可指定 cwd | dangerous |
+| `download` | 从 http(s) URL 下载文件到设备（上限 200 MiB，支持 sha256 校验） | sensitive |
+| `ui` | `uiautomator dump` 出节点树（压缩空白，上限 64 KiB） | sensitive |
+| `env` | SDK/ABI/屏幕密度/locale/机型等环境事实，无参数 | safe |
+| `job` | 异步长命令：start/status/list/kill，以应用身份运行 | sensitive |
+| `clipboard_get` | 读剪贴板（Android 10+ 仅前台可读） | sensitive |
+| `clipboard_set` | 写剪贴板，支持中文与表情，上限 65536 字符 | sensitive |
+| `undo` | 列出/执行撤销点：file 写删、settings put、pkg disable 可回滚 | sensitive |
+| `app_info` | 版本、签名、ABI、权限、系统应用标记 | safe |
+| `forward` | 设备侧 TCP 代理（socat），默认只听 `127.0.0.1`，`allow_lan` 才开放局域网 | dangerous |
 
-## 已知限制 / 后续里程碑
+### debug（调试，默认关闭）
 
-- 无法在手机端编译，构建只走 CI；
-- Shizuku 后端已实现能力子集（shell/pkg/file/settings/screen/input/logcat 等），未开放的能力不会出现在 `tools/list`；
-- ADB 后端（M6）、受限档无障碍/录屏（M7）、SSE 与 artifact 句柄（M8）、BLE（M9）均未开始；
-- `ShellRunner` 超时依赖 libsu 的阻塞调用，超时后旧命令可能仍在设备上运行（M2 改进）。
+| 工具 | 作用 | 风险 |
+|---|---|---|
+| `crash` | dropbox / anr / tombstone 崩溃摘要，每条裁剪到时间、原因、堆栈前 40 行，总计 ≤ 8 KiB | sensitive |
+| `perf` | mem / gfx / cpu / threads 采样摘要，总输出 ≤ 8 KiB | sensitive |
+| `activity` | 前台 Activity、可见窗口、焦点窗口 | sensitive |
+| `monkey` | 限定单包随机事件，拒绝系统应用，事件上限 1000 | dangerous |
+
+### apps（架构补充，默认开启）
+
+| 工具 | 作用 | 风险 |
+|---|---|---|
+| `net` | 只读网络事实：links / routes / dns / conns，缺数据时显式 `degraded` | sensitive |
+| `wait` | 轮询等待端口 / 包 / 日志正则 / 网关 accept 恢复，命中即返回 | safe |
+| `mcp_apps` | 列出已登记的 App MCP 端点；代理路由尚未提供，现返回空列表与说明 | sensitive |
+
+## 安全模型
+
+- **网段白名单**：只认 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 完全不参与判定；未命中返回 403 且无响应体。
+- **Bearer 令牌**：256 bit 随机、Base64URL 无填充；Keystore AES-256-GCM 加密存储；常量时间比较；重置即清空全部会话。
+- **限速**：每 IP 60 req/min 滑动窗口，超出返回 429（带 `Retry-After` 与结构化 body）；连续 5 次 401 冷却 10 分钟，期间返回 403。
+- **审批**：会改变设备状态的工具在签发批准令牌前完成 schema 与语义校验；令牌绑定 tool + arguments 摘要，5 分钟有效，参数必须完全一致才能执行。
+- **路径保护**：`PathPolicy` 对系统关键路径做整树/自身保护，可写例外只放行 `/data/local/tmp` 这类明确位置；`file` 与 `download` 共用同一判定，判定发生在审批之前。
+- **撤销**：写操作快照保留 24 小时；`undo apply` 先在签发令牌前比对当前状态，不符返回 `undo_stale` 且不消耗撤销点。
+- **明文 HTTP**：v1 不做 TLS，安全性由白名单 + 令牌 + 限速三层兜底。**仅限可信局域网使用，不要把端口暴露到公网**；需要远程访问请走加密隧道。
+
+## 常见问题
+
+**连不上 / 一直 403**
+检查白名单里是否有当前 WiFi 网段，以及监听范围是否为局域网；`X-Forwarded-For` 不参与判定，反代场景需保证 TCP 对端在网段内。
+
+**只有本机能用**
+默认监听 `127.0.0.1`。到「状态」页把监听范围切到 `0.0.0.0`，并在白名单加入网段，保存后自动重启监听。
+
+**返回 429**
+触发每 IP 60 req/min 限速。按响应里的 `Retry-After` 退避；批量操作请合并请求。
+
+**后端显示「受限」**
+没有检测到 Root 或 Shizuku。Root 设备确认 su 授权弹窗；Shizuku 需安装并激活，且开放所需权限。受限档只保留不需要特权的工具，属于预期降级。
+
+**工具比我预期的少**
+工具只在后端能力满足且所属能力包开启时出现。`debug` 包默认关闭，可在能力页开启；Shizuku 后端只开放已实现的能力子集。
+
+**装不上 APK / unknown source**
+系统拦截了未知来源安装。到系统设置里允许当前 App 安装未知应用，或改用 `adb install`。
+
+**升级后行为变了**
+新版本可在应用内「检查更新」直接升级，也可从 Releases 下载。升级不会清空令牌与设置，但重置令牌会清空全部会话。
+
+## 开发与构建
+
+本仓库**不在手机上编译**：本地只改代码，构建统一走 GitHub Actions。
+
+- push 到 `main` 或手动触发 `build` workflow，产出 `mimir-debug-apk` artifact；
+- 打 tag 后同一 workflow 会把 APK 发布到 GitHub Releases，应用内更新读取的就是这里；
+- 构建环境：JDK 17、Android SDK Platform 35、Build-Tools 35.x、Gradle 8.9（仓库不提交 wrapper jar，用命令行 Gradle）；AGP 8.7.3 / Kotlin 2.0.21 / Compose BOM 2024.10.00。
+
+有 Android SDK 的机器上本地构建：
+
+```bash
+export ANDROID_HOME=$HOME/Android/Sdk
+gradle assembleDebug
+```
+
+发布流程：改 `versionCode` / `versionName` → push → CI 出包 → Release 生成，应用内检查更新即可看到新版本。
+
+## 目录结构
+
+```
+mimir/
+├── app/src/main/java/io/github/jiang990/mimir/
+│   ├── ui/          # Compose 页面（状态 / 令牌 / 日志 / 能力）
+│   ├── service/     # GatewayService、BootReceiver
+│   ├── mcp/         # JSON-RPC、McpServer、SessionStore、HttpGatewayServer
+│   ├── security/    # TokenStore、IpWhitelist、RateLimiter、Redactor
+│   ├── privilege/   # Root / Shizuku / Restricted 后端与探测
+│   ├── shell/       # ShellRunner（懒加载、超时、串行化、异常归一）
+│   ├── tools/       # ToolRegistry + 工具、SchemaGuard、PathPolicy、UndoStore
+│   ├── update/      # 检查更新与安装
+│   ├── settings/    # DataStore 设置
+│   ├── log/         # 内存日志（脱敏）
+│   └── state/       # 服务 → UI 的共享 StateFlow
+├── docs/design.md
+├── docs/intro.md
+└── .github/workflows/build.yml
+```
+
+## 文档
+
+- [设计文档](docs/design.md)：协议、安全、工具签名与里程碑
+- [项目简介](docs/intro.md)：为什么需要它、三层分工、能力清单
+
+## 许可
+
+[MIT](LICENSE)。仅供自有设备的调试与自动化使用；本工具提供的能力等价于把设备控制权交给网络对端，请自行评估并承担风险。
