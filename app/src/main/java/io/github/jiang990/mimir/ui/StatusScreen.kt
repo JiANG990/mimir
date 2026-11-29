@@ -480,9 +480,9 @@ private const val MANUAL_DOWNLOAD_URL = "https://github.com/JiANG990/mimir/relea
 
 /** 失败原因 → 用户可操作的文案（不展示底层异常、IP、host）。 */
 private fun updateFailureText(failure: UpdateFailure): String = when (failure) {
-    UpdateFailure.FAKE_IP ->
-        "检查更新失败：手机代理返回了 Fake-IP（198.18.0.0/15），但没有接管本应用的流量。" +
-            "请关闭代理后重试，或点「手动下载」用浏览器下载。"
+    UpdateFailure.RESERVED_ADDRESS ->
+        "检查更新失败：GitHub 被 DNS 解析到 198.18.0.0/15 保留地址，本机连不上。" +
+            "请换一个网络或开启可用代理后重试，也可以点「手动下载」用浏览器下载。"
     UpdateFailure.NETWORK ->
         "检查更新失败：无法连接 GitHub。请检查网络或代理设置后重试，或点「手动下载」。"
     UpdateFailure.HTTP ->

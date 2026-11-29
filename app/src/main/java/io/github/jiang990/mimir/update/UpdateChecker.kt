@@ -33,8 +33,8 @@ data class UpdateInfo(
 
 /** 检查更新的失败原因：UI 按枚举给出可操作文案，不直接展示底层异常。 */
 enum class UpdateFailure {
-    /** DNS 被代理接管，解析到 198.18.0.0/15 的 Fake-IP，但代理没有接管本应用流量 */
-    FAKE_IP,
+    /** DNS 把 GitHub 解析到 198.18.0.0/15 保留段，本机无法连通 */
+    RESERVED_ADDRESS,
 
     /** 普通网络不可达（无网络、DNS、TLS、超时） */
     NETWORK,
@@ -74,8 +74,8 @@ object UpdateChecker {
     private const val USER_AGENT = "mimir-android-updater"
     private const val HOST = "api.github.com"
 
-    private const val FAKE_IP_MESSAGE =
-        "DNS 解析到了代理的 Fake-IP（198.18.0.0/15），但代理没有接管本应用的流量；请关闭代理后重试，或用浏览器手动下载"
+    private const val RESERVED_ADDRESS_MESSAGE =
+        "GitHub 被 DNS 解析到 198.18.0.0/15 保留地址，本机无法连通；请改用可用的网络或代理，或用浏览器手动下载"
     private const val NETWORK_MESSAGE = "无法连接 GitHub，请检查网络或代理设置后重试"
     private const val PARSE_MESSAGE = "GitHub 返回的数据无法解析，请稍后重试或用浏览器手动下载"
 
@@ -146,9 +146,9 @@ object UpdateChecker {
             val status = try {
                 connection.responseCode
             } catch (e: IOException) {
-                // 连接层失败：先确认 DNS 是否被代理替换成 Fake-IP，再归为普通网络失败
-                val failure = if (resolvedToFakeIp()) UpdateFailure.FAKE_IP else UpdateFailure.NETWORK
-                val message = if (failure == UpdateFailure.FAKE_IP) FAKE_IP_MESSAGE else NETWORK_MESSAGE
+                // 连接层失败：DNS 解析到保留段时单独提示，否则归为普通网络失败
+                val failure = if (resolvedToReservedAddress()) UpdateFailure.RESERVED_ADDRESS else UpdateFailure.NETWORK
+                val message = if (failure == UpdateFailure.RESERVED_ADDRESS) RESERVED_ADDRESS_MESSAGE else NETWORK_MESSAGE
                 throw UpdateCheckException(failure, message)
             }
             if (status != HttpURLConnection.HTTP_OK) {
@@ -174,8 +174,8 @@ object UpdateChecker {
         }
     }
 
-    /** 解析当前系统 DNS 结果里是否出现 Clash 的 Fake-IP 段 198.18.0.0/15。 */
-    private fun resolvedToFakeIp(): Boolean = try {
+    /** 解析当前系统 DNS 结果里是否出现 198.18.0.0/15 保留段地址。 */
+    private fun resolvedToReservedAddress(): Boolean = try {
         InetAddress.getAllByName(HOST).any { address ->
             val bytes = address.address
             if (bytes.size != 4) return@any false
