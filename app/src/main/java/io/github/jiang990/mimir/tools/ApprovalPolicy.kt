@@ -63,7 +63,8 @@ object ApprovalPolicy {
             "forward" -> if (op == "list" || op == null) null else {
                 val local = args.stringOrNull("local").orEmpty()
                 val remote = args.stringOrNull("remote").orEmpty()
-                if (remote.isBlank()) "端口转发操作 $op：local=$local" else "端口转发操作 $op：local=$local remote=$remote"
+                val lan = if (args.booleanOrNull("allow_lan") == true) "（将对局域网开放：监听 0.0.0.0）" else ""
+                if (remote.isBlank()) "端口转发操作 $op：local=$local$lan" else "端口转发操作 $op：local=$local remote=$remote$lan"
             }
             "mcp_apps" -> null
             "crash", "perf", "activity", "net", "wait", "env", "app_info", "ui", "logcat", "diagnose" -> null

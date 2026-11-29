@@ -32,6 +32,9 @@ object JobTool : MimirTool {
     /** job_id 白名单：与 [JobStore] 生成的 `job-<序号>` 格式一致，同时拒绝路径/命令注入字符。 */
     private val JOB_ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
 
+    /** 命令串长度上限：200KB 的命令不可能有正常用途，只会把审批卡片和日志撑爆。 */
+    private const val MAX_CMD_CHARS = 65_536
+
     override fun mutating(args: JsonObject): Boolean {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         return op == "start" || op == "kill"
@@ -46,7 +49,12 @@ object JobTool : MimirTool {
         // 被包装成一条正常申请送给人审阅。
         when (op) {
             "start" -> {
-                if (args.stringOrNull("cmd").isNullOrBlank()) return "start 需要参数 cmd（不能为空白）"
+                val cmd = args.stringOrNull("cmd")
+                if (cmd.isNullOrBlank()) return "start 需要参数 cmd（不能为空白）"
+                // 长度上限同样必须在签发批准令牌之前拦住
+                if (cmd.length > MAX_CMD_CHARS) {
+                    return "invalid_arguments: 参数 cmd 长度不得超过 $MAX_CMD_CHARS（当前 ${cmd.length}）"
+                }
             }
             "status", "kill" -> {
                 val id = args.stringOrNull("job_id")?.trim()
@@ -78,7 +86,8 @@ object JobTool : MimirTool {
             }
             putJsonObject("cmd") {
                 put("type", "string")
-                put("description", "start 必填：交给 `sh -c` 的命令串")
+                put("description", "start 必填：交给 `sh -c` 的命令串（上限 $MAX_CMD_CHARS 字符）")
+                put("maxLength", MAX_CMD_CHARS)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")

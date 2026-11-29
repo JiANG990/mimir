@@ -37,90 +37,12 @@ object FileTool : MimirTool {
 
     private const val MAX_READ_BYTES = 1024 * 1024
     private const val MAX_LIST = 2000
+    /** 写入上限与读取上限一致：1 MiB（Base64 解码后）。 */
+    private const val MAX_WRITE_BYTES = MAX_READ_BYTES
+    /** 1 MiB 字节按 Base64 展开后的最大字符数（含补齐）。 */
+    private const val MAX_WRITE_B64_LENGTH = ((MAX_WRITE_BYTES + 2) / 3) * 4
 
-    /**
-     * 整树保护的路径：等于它、或位于它之下，都必须显式 `force:true`。
-     *
-     * 只收「整棵树都不该由 AI 随手删」的系统位置：`/system/bin` 被 `/system` 覆盖，
-     * `/data/user/0`、`/data/system`、`/data/adb` 被 `/data` 覆盖。
-     */
-    private val TREE_PROTECTED_PATHS = listOf(
-        "/system", "/system_root", "/vendor", "/product", "/apex", "/odm",
-        "/boot", "/proc", "/dev", "/dev/block",
-        "/data", "/efs", "/persist", "/metadata", "/init.rc",
-    )
-
-    /**
-     * 已知挂载根：只用来识别「规范化后仍不在任何挂载点下」的畸形路径。
-     *
-     * `/system\x` 这类路径 app 自身无法 stat，旧逻辑会跳过存在性检查直接签发批准令牌，
-     * 于是出现 `approval_required` + `preview.exists:false` 的自相矛盾结果。
-     */
-    private val KNOWN_MOUNT_ROOTS = listOf(
-        "/system", "/system_ext", "/system_root", "/data", "/sdcard", "/storage",
-        "/vendor", "/vendor_dlkm", "/product", "/odm", "/odm_dlkm", "/apex",
-        "/boot", "/proc", "/dev", "/mnt", "/sys", "/etc", "/init", "/init.rc",
-        "/acct", "/cache", "/config", "/linkerconfig", "/metadata", "/oem",
-        "/persist", "/postinstall", "/root", "/tmp",
-    )
-
-    /**
-     * 只保护自身的挂载根：删它本身要 `force:true`，但它下面的用户数据不继承保护。
-     *
-     * 为什么不能整树保护：`/sdcard` 下的 `Download`、`DCIM`、截图都是用户文件，
-     * 用户要 AI 清理自己存储里的东西是正常需求；把整棵树判成「系统关键路径」
-     * 会让 `file delete /sdcard/xxx.png` 被误拦（外部实测踩到过）。
-     * `/` 也在这里：任何绝对路径都在 `/` 之下，前缀判定会把所有删除拦死。
-     */
-    private val SELF_ONLY_PROTECTED_PATHS = listOf(
-        "/", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt",
-    )
-
-    /**
-     * 受保护路径下的可写例外：命中这些目录（或其子路径）时不做受保护判定。
-     *
-     * 必须放在前缀判定之前：`/data/local/tmp` 位于被保护的 `/data` 之下，
-     * 但它是 shell 用户的常规临时目录，`file delete /data/local/tmp/x` 属于正常用法。
-     * 例外只放行精确的子路径，不会顺带放行 `/data/local/other`。
-     */
-    private val WRITABLE_EXCEPTIONS = listOf(
-        "/data/local/tmp",
-    )
-
-    /** 规范化：合并重复斜杠、去掉 `.`、折叠 `..`、去掉结尾斜杠。 */
-    private fun normalizePath(raw: String): String {
-        val collapsed = raw.trim().replace(Regex("/+"), "/")
-        val stack = ArrayDeque<String>()
-        for (part in collapsed.split('/')) {
-            when (part) {
-                "", "." -> Unit
-                ".." -> {
-                    if (stack.isNotEmpty()) stack.removeLast()
-                }
-                else -> stack.addLast(part)
-            }
-        }
-        return if (stack.isEmpty()) "/" else "/" + stack.joinToString("/")
-    }
-
-    private fun isWritableException(normalized: String): Boolean =
-        WRITABLE_EXCEPTIONS.any { allowed ->
-            normalized == allowed || normalized.startsWith("$allowed/")
-        }
-
-    /**
-     * 受保护路径判定：可写例外优先放行，然后分「整树保护」和「仅保护自身」两档。
-     *
-     * @param path 用于在错误信息里展示的原始路径（提示用的是哪一档保护）
-     */
-    private fun isProtectedPath(normalized: String): Boolean {
-        if (isWritableException(normalized)) return false
-        if (normalized in SELF_ONLY_PROTECTED_PATHS) return true
-        return TREE_PROTECTED_PATHS.any { guarded ->
-            normalized == guarded || normalized.startsWith("$guarded/")
-        }
-    }
-
+    /** 写入/删除前的路径判定统一由同包的 [PathPolicy] 负责，避免各工具各写一份。 */
     private fun forceRequested(args: JsonObject): Boolean = args.booleanOrNull("force") == true
 
     private fun protectedPathError(path: String, normalized: String, identity: String): ToolResult =
@@ -131,11 +53,8 @@ object FileTool : MimirTool {
                 put("normalized_path", normalized)
                 put(
                     "error",
-                    if (normalized in SELF_ONLY_PROTECTED_PATHS) {
-                        "这是挂载根，删除等于清空整个挂载点；确实要删请显式传 force:true（其下的普通文件不受保护）"
-                    } else {
-                        "这是系统关键路径（整树受保护），已拦截；确实要删请显式传 force:true"
-                    },
+                    "该路径属于受保护范围（系统关键路径或挂载点本身），已拦截；" +
+                        "确实要删请显式传 force:true（挂载根下的普通文件不受保护）",
                 )
                 put("identity", identity)
             }.toString(),
@@ -154,7 +73,20 @@ object FileTool : MimirTool {
         }
         val path = args.stringOrNull("path")?.trim()
         if (path.isNullOrBlank()) return "缺少参数 path"
-        if (op == "write" && args.stringOrNull("data_b64") == null) return "write 需要参数 data_b64"
+        if (op == "write") {
+            // 非法 Base64 以前会一路走到审批：审阅者看到一张「写入 N 字节」的卡片，
+            // 实际批准后才在 call() 里解码失败。必须在签发批准令牌之前拒绝。
+            val dataB64 = args.stringOrNull("data_b64") ?: return "write 需要参数 data_b64"
+            val decoded = try {
+                Base64.decode(dataB64, Base64.DEFAULT)
+            } catch (e: IllegalArgumentException) {
+                return "invalid_arguments: data_b64 不是合法的 Base64（${e.message ?: "解码失败"}）"
+            }
+            if (decoded.size > MAX_WRITE_BYTES) {
+                return "invalid_arguments: data_b64 解码后 ${decoded.size} 字节，" +
+                    "超过写入上限 $MAX_WRITE_BYTES 字节（请拆分后用 shell 分块写入）"
+            }
+        }
         if (op == "read") {
             // 以前是 coerce 静默夹取：limit=0 会变成 1 字节、limit=5000000 会截成 1 MiB，
             // 调用方拿到的数据与字面参数不符却没有任何信号。改成显式拒绝并给出正确用法。
@@ -175,21 +107,18 @@ object FileTool : MimirTool {
         if (path.any { it < ' ' || it == '\u007F' }) {
             return "invalid_arguments: 路径含控制字符（禁止 NUL/换行/制表符等）：${path.map { if (it < ' ' || it == '\u007F') "\\u%04x".format(it.code) else it.toString() }.joinToString("")}"
         }
-        val normalized = normalizePath(path)
+        val normalized = PathPolicy.normalize(path)
         // 反斜杠不是 Android 路径分隔符。若规范化后连已知挂载根都不匹配，说明这是畸形路径：
         // 这种路径 app 无法 stat，跳过存在性检查直接签令牌就会得到
         // `approval_required` 且 `preview.exists:false` 的矛盾结果，因此直接拒绝。
-        if (normalized.contains('\\') && !hasKnownMountRoot(normalized)) {
+        if (normalized.contains('\\') && !PathPolicy.hasKnownMountRoot(normalized)) {
             return "invalid_arguments: 路径不属于任何已知挂载点，疑似非法路径：$path"
         }
         if (op == "delete") {
             // 必须在签发批准令牌之前拦下：否则审阅者会先收到一条「删除 /system」的申请，
             // 批准后才被 call() 拒绝，受保护路径的承诺就失效了。
-            if (isProtectedPath(normalized) && !forceRequested(args)) {
-                // 「protected_path:」前缀由 ToolRegistry 识别为结构化错误码
-                return "protected_path: 拒绝删除系统关键路径 $normalized；" +
-                    "该路径属于受保护范围（判定发生在签发批准令牌之前），确实要删请显式传 force:true"
-            }
+            // 判定规则与 download 等工具共用 PathPolicy，避免两处各写一份后漂移。
+            PathPolicy.checkWritable(path, forceRequested(args), "删除")?.let { return it }
         }
         // 存在性判定放在受保护判定之后：受保护的路径不必告诉调用方它存不存在。
         // 只查 app 自己能 stat 的位置——`/data/adb`、`/system` 这类 app uid 看不到的路径
@@ -199,7 +128,7 @@ object FileTool : MimirTool {
             "write" -> normalized.substringBeforeLast('/').ifEmpty { "/" }
             else -> null
         }
-        if (statTarget != null && isAppReadableRoot(statTarget) && !java.io.File(statTarget).exists()) {
+        if (statTarget != null && PathPolicy.isAppReadableRoot(statTarget) && !java.io.File(statTarget).exists()) {
             return if (op == "write") {
                 "not_found: 父目录不存在：$statTarget（write 不会自动建目录）"
             } else {
@@ -209,17 +138,7 @@ object FileTool : MimirTool {
         return null
     }
 
-    /** 规范化后的路径是否落在某个已知挂载根（或其子路径）下。 */
-    private fun hasKnownMountRoot(normalized: String): Boolean =
-        normalized == "/" || KNOWN_MOUNT_ROOTS.any { root ->
-            normalized == root || normalized.startsWith("$root/")
-        }
 
-    /** app 自身 uid 能 stat 的挂载根：只有这些位置适合在令牌前做存在性判定。 */
-    private fun isAppReadableRoot(normalized: String): Boolean =
-        listOf("/sdcard", "/storage/emulated/0", "/storage/self/primary").any { root ->
-            normalized == root || normalized.startsWith("$root/")
-        }
 
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
@@ -240,7 +159,8 @@ object FileTool : MimirTool {
             }
             putJsonObject("data_b64") {
                 put("type", "string")
-                put("description", "write 必填：内容（Base64）")
+                put("description", "write 必填：内容（Base64），解码后不得超过 1 MiB")
+                put("maxLength", MAX_WRITE_B64_LENGTH)
             }
             putJsonObject("offset") {
                 put("type", "integer")
@@ -362,19 +282,37 @@ object FileTool : MimirTool {
             )
         }
         val total = stParts.getOrNull(0)?.toLongOrNull() ?: 0L
-        val start = offset.toLong().coerceAtMost(total)
-        val want = minOf(limit.toLong(), total - start)
-        val cmd = "tail -c +${start + 1} ${quote(path)} 2>/dev/null | head -c $want | base64 -w0"
+        val start = if (total > 0) minOf(offset.toLong(), total) else offset.toLong()
+
+        // 不依赖 st_size 的流式读取：procfs/sysfs 的 st_size 恒为 0，旧实现用
+        // min(limit, total - start) 算出 want=0，/proc/version 这类文件会被静默读空。
+        // tail|head 只按字节数截断，对伪文件与无限流（/dev/zero）同样成立——
+        // head 读满 limit 即关闭管道，tail 随即结束；/dev/null 读 0 字节是正确结果。
+        val cmd = "tail -c +${start + 1} ${quote(path)} 2>/dev/null | head -c $limit | base64 -w0"
         val r = ctx.shell.run(cmd, 20_000)
         if (r.timedOut || r.busy) return failure("read", path, r, identity)
         val b64 = r.stdout.trim()
+        val readBytes = if (b64.isEmpty()) {
+            0
+        } else {
+            try {
+                Base64.decode(b64, Base64.DEFAULT).size
+            } catch (e: IllegalArgumentException) {
+                0
+            }
+        }
+
+        // st_size > 0 时是真实大小；伪文件系统没有可用大小，只能给「偏移 + 实际读到」
+        // 的估计值，此时读满 limit 即视为还有剩余（truncated）。
+        val bytesTotal = if (total > 0) total else start + readBytes
+        val truncated = if (total > 0) start + readBytes < total else readBytes >= limit
         return ToolResult.ok(
             buildJsonObject {
                 put("path", path)
                 put("offset", start)
-                put("bytes_total", total)
+                put("bytes_total", bytesTotal)
                 put("data_b64", b64)
-                put("truncated", start + want < total)
+                put("truncated", truncated)
                 put("identity", identity)
             }.toString(),
         )
@@ -463,10 +401,10 @@ object FileTool : MimirTool {
 
     private suspend fun delete(ctx: ToolContext, path: String, args: JsonObject): ToolResult {
         val identity = whoami(ctx)
-        val normalized = normalizePath(path)
+        val normalized = PathPolicy.normalize(path)
         val forced = forceRequested(args)
         // 二次防线：validate() 已经在签发令牌前拦过；直接调用 call() 的入口仍然安全
-        if (isProtectedPath(normalized) && !forced) {
+        if (PathPolicy.isProtected(normalized) && !forced) {
             return protectedPathError(path, normalized, identity)
         }
         val st = ctx.shell.run("stat -c '%F' ${quote(path)} 2>&1", 8_000)
@@ -481,7 +419,7 @@ object FileTool : MimirTool {
                 put("deleted", true)
                 put("was_dir", isDir)
                 put("identity", identity)
-                if (isProtectedPath(normalized) && forced) {
+                if (PathPolicy.isProtected(normalized) && forced) {
                     // 强制放行要留在结果里，审阅/事后审计能看到这不是普通删除
                     put("code", "protected_path_forced")
                     put("note", "目标是系统关键路径，本次由调用方显式传 force:true 强制删除；操作不可回滚")

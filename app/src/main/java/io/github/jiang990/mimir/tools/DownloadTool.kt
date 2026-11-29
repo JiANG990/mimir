@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
@@ -62,7 +63,8 @@ object DownloadTool : MimirTool {
             }
             putJsonObject("path") {
                 put("type", "string")
-                put("description", "保存路径；缺省为 <cacheDir>/<推断的文件名，含扩展名>")
+                put("description", "保存路径（不能是受保护路径，不会自动建父目录）；缺省为 <cacheDir>/<推断的文件名，含扩展名>")
+                put("minLength", 1)
             }
             putJsonObject("sha256") {
                 put("type", "string")
@@ -75,10 +77,25 @@ object DownloadTool : MimirTool {
                 put("maximum", MAX_TIMEOUT_MS)
                 put("default", DEFAULT_TIMEOUT_MS)
             }
+            putJsonObject("force") {
+                put("type", "boolean")
+                put("description", "显式允许写入系统关键路径（/system、/data/adb 等），默认 false；判定发生在签发批准令牌之前")
+                put("default", false)
+            }
         }
         put("required", kotlinx.serialization.json.buildJsonArray {
             add(kotlinx.serialization.json.JsonPrimitive("url"))
         })
+    }
+
+    /**
+     * 路径保护判定必须在签发批准令牌之前：以前 `download` 的 `path` 完全不过判定，
+     * 能直接往 `/data/adb`、`/system` 落盘，绕过整个 protected_path 底线。
+     */
+    override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
+        val path = args.stringOrNull("path")?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return PathPolicy.checkWritable(path, args.booleanOrNull("force") == true, "写入")
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
@@ -106,20 +123,31 @@ object DownloadTool : MimirTool {
             )
         }
 
+        val targetHost = url.host
+        val targetScope = targetScopeOf(targetHost)
+
         if (explicitPath != null) {
             val f = File(explicitPath)
             if (f.isDirectory) return@withContext ToolResult.error("path 是目录：${f.absolutePath}")
             val parent = f.parentFile ?: ctx.appContext.cacheDir
-            if (!parent.exists() && !parent.mkdirs()) {
-                return@withContext ToolResult.error("无法创建目录：${parent.absolutePath}")
+            // 不再自动建目录：mkdirs() 会把「写错路径」变成「在系统目录里凭空造出目录」，
+            // 父目录是否存在交给调用方显式创建。
+            if (!parent.exists()) {
+                return@withContext ToolResult.error(
+                    buildJsonObject {
+                        put("code", "not_found")
+                        put("error", "父目录不存在：${parent.absolutePath}（download 不会自动建目录）")
+                        put("path", f.absolutePath)
+                    }.toString(),
+                )
             }
-            return@withContext fetch(url, urlText, f, parent, timeoutMs, expectedSha)
+            return@withContext fetch(url, urlText, f, parent, timeoutMs, expectedSha, targetHost, targetScope)
         }
 
         // 没有显式 path：文件名要等响应头（Content-Disposition / Content-Type）才定得下来，
         // 所以先落一个 .part，拿到名字再 rename。
         val cacheDir = ctx.appContext.cacheDir
-        return@withContext fetch(url, urlText, null, cacheDir, timeoutMs, expectedSha)
+        return@withContext fetch(url, urlText, null, cacheDir, timeoutMs, expectedSha, targetHost, targetScope)
     }
 
     private fun fetch(
@@ -129,8 +157,12 @@ object DownloadTool : MimirTool {
         parent: File,
         timeoutMs: Int,
         expectedSha: String?,
+        targetHost: String,
+        targetScope: String,
     ): ToolResult {
         val part = File(parent, "download-${System.currentTimeMillis()}.part")
+        // 显式 path 时临时文件是 <target>.part，与兜底 part 不是同一个，失败路径要清对文件
+        var createdPart: File? = null
         var conn: HttpURLConnection? = null
         try {
             val connection = (url.openConnection() as HttpURLConnection).apply {
@@ -148,6 +180,8 @@ object DownloadTool : MimirTool {
                         put("status", code)
                         put("url", urlText)
                         put("detail", connection.responseMessage ?: "")
+                        put("target_host", targetHost)
+                        put("target_scope", targetScope)
                     }.toString(),
                 )
             }
@@ -164,6 +198,7 @@ object DownloadTool : MimirTool {
             val baseName = nameFromDisposition ?: nameFromUrl
             val target = explicitTarget ?: File(parent, finalizeName(baseName, contentType))
             val partFile = if (explicitTarget != null) File(target.parentFile ?: parent, target.name + ".part") else part
+            createdPart = partFile
 
             val digest = MessageDigest.getInstance("SHA-256")
             var total = 0L
@@ -213,6 +248,8 @@ object DownloadTool : MimirTool {
                     put("bytes", total)
                     put("sha256", actualSha)
                     put("content_type", contentType)
+                    put("target_host", targetHost)
+                    put("target_scope", targetScope)
                     put(
                         "name_source",
                         when {
@@ -225,7 +262,25 @@ object DownloadTool : MimirTool {
                 }.toString(),
             )
         } catch (t: Throwable) {
-            part.delete()
+            (createdPart ?: part).delete()
+            // 连接阶段的底层异常细节不能回显：原样返回 "Failed to connect to /192.168.88.1:65000"
+            // 等于给调用方一个端口扫描器。统一成不区分「拒绝连接/超时/不可达」的文案。
+            if (isConnectionFailure(t)) {
+                val port = when {
+                    url.port > 0 -> url.port
+                    url.protocol.equals("https", ignoreCase = true) -> 443
+                    else -> 80
+                }
+                return ToolResult.error(
+                    buildJsonObject {
+                        put("code", "network_unreachable")
+                        put("error", "无法连接目标（$targetHost:$port）：网络不可达或端口未开放")
+                        put("url", urlText)
+                        put("target_host", targetHost)
+                        put("target_scope", targetScope)
+                    }.toString(),
+                )
+            }
             return ToolResult.error(
                 buildJsonObject {
                     put("error", "下载失败")
@@ -262,3 +317,36 @@ object DownloadTool : MimirTool {
         return "$name.$ext"
     }
 }
+/**
+ * 目标主机是否属于内网/回环：回环、RFC1918、链路本地 169.254/16、CGNAT 100.64/10。
+ * 只按字面量判断，域名（含 DDNS）一律按公网处理，不触发 DNS 解析。
+ */
+internal fun isPrivateTarget(host: String): Boolean {
+    val h = host.trim().lowercase().removePrefix("[").removeSuffix("]")
+    if (h.isEmpty()) return false
+    if (h == "localhost" || h.endsWith(".localhost")) return true
+    if (h == "::1" || h == "0:0:0:0:0:0:0:1") return true
+    // IPv6 字面量才按前缀判内网；域名以 fc/fd 开头不能误判
+    if (h.contains(':') && (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd"))) return true
+    val octets = h.split('.')
+    if (octets.size != 4) return false
+    val nums = octets.map { it.toIntOrNull() ?: return false }
+    if (nums.any { it !in 0..255 }) return false
+    val a = nums[0]
+    val b = nums[1]
+    return a == 127 || a == 10 ||
+        (a == 172 && b in 16..31) ||
+        (a == 192 && b == 168) ||
+        (a == 169 && b == 254) ||
+        (a == 100 && b in 64..127)
+}
+
+/** 结果/预览里的暴露面标记：private = 内网或回环，public = 其它。 */
+internal fun targetScopeOf(host: String): String = if (isPrivateTarget(host)) "private" else "public"
+
+/** 连接阶段的失败（DNS 解析失败/拒绝连接/路由不可达/超时），细节一律不对外回显。 */
+private fun isConnectionFailure(t: Throwable): Boolean =
+    t is java.net.UnknownHostException ||
+        t is java.net.ConnectException ||
+        t is java.net.NoRouteToHostException ||
+        t is java.net.SocketTimeoutException

@@ -53,7 +53,29 @@ object UndoStore {
         val createdAt: Long,
         val note: String,
         val extra: JsonObject,
+        /** 是否已经执行过撤销：已执行的撤销点不能再应用一次（会把已恢复的数据再删一次）。 */
+        val applied: Boolean = false,
     )
+
+    /** 撤销点查询结果：用于在签发批准令牌之前判断「不存在 / 已执行 / 已过期」。 */
+    enum class UndoState { OK, APPLIED, EXPIRED, MISSING }
+
+    /**
+     * 只查单条撤销记录的状态，不读备份内容。
+     *
+     * `validate()` 没有 ToolContext，只能拿到 Application 的 cacheDir，所以这里接受
+     * 目录而不是 ToolContext；目录布局与 [root] 完全一致（`<cacheDir>/undo/<id>/meta.json`）。
+     */
+    fun check(cacheDir: File, id: String): UndoState {
+        if (!UNDO_ID_REGEX.matches(id)) return UndoState.MISSING
+        val base = File(cacheDir, "undo").canonicalFile
+        val dir = File(base, id).canonicalFile
+        if (dir.parentFile != base) return UndoState.MISSING
+        val meta = readMeta(dir) ?: return UndoState.MISSING
+        if (meta.applied) return UndoState.APPLIED
+        if (now() - meta.createdAt > TTL_MS) return UndoState.EXPIRED
+        return UndoState.OK
+    }
 
     private fun root(ctx: ToolContext): File = File(ctx.appContext.cacheDir, "undo").apply { mkdirs() }
 
@@ -199,6 +221,23 @@ object UndoStore {
                     put("length", args.stringOrNull("text")?.length ?: 0)
                     put("reversible", false)
                     put("rollback_limitation", "不备份剪贴板原文，覆盖后无法还原")
+                }
+                "download" -> {
+                    val urlText = args.stringOrNull("url").orEmpty()
+                    val host = try {
+                        java.net.URL(urlText).host.orEmpty()
+                    } catch (t: Throwable) {
+                        ""
+                    }
+                    buildJsonObject {
+                        put("operation", "下载文件到本地")
+                        put("url", urlText)
+                        put("path", args.stringOrNull("path") ?: "（自动命名到应用缓存目录）")
+                        put("target_host", host)
+                        put("target_scope", targetScopeOf(host))
+                        put("reversible", false)
+                        put("rollback_limitation", "下载会写入目标路径；覆盖已有文件时不做备份")
+                    }
                 }
                 "monkey" -> buildJsonObject {
                     put("operation", "随机点击（无快照能力）")
@@ -396,6 +435,8 @@ object UndoStore {
 
     /** 列出未过期的撤销点，最新在前。 */
     fun list(ctx: ToolContext): List<JsonObject> = allMeta(ctx)
+        // 已执行过的撤销点不再出现在「仍可回滚」列表里，避免误点第二次
+        .filter { !it.applied }
         .sortedByDescending { it.createdAt }
         .map { m ->
             buildJsonObject {
@@ -416,9 +457,10 @@ object UndoStore {
     suspend fun apply(ctx: ToolContext, undoId: String): String? {
         if (!UNDO_ID_REGEX.matches(undoId)) return "undo_id 格式非法：$undoId"
         val meta = readMeta(ctx, undoId) ?: return "undo_id 不存在或已过期：$undoId"
+        if (meta.applied) return "该撤销点已执行"
         if (now() - meta.createdAt > TTL_MS) return "undo_id 已过期（保留 ${TTL_MS / 3_600_000} 小时）"
         val dir = snapshotDir(ctx, meta.id) ?: return "undo_id 格式非法：${meta.id}"
-        return when (meta.kind) {
+        val failure: String? = when (meta.kind) {
             "file_new" -> {
                 // 必须走特权通道：撤销删除若用应用身份，就会出现「写得进去、删不掉」
                 val path = meta.extra.stringOrNull("path").orEmpty()
@@ -451,6 +493,9 @@ object UndoStore {
             "pkg_stopped" -> null
             else -> "该快照不可撤销（kind=${meta.kind}）：${meta.note}"
         }
+        // 成功还原后落 applied 标记；重复 apply 会在上面被 applied 检查拦下
+        if (failure == null) writeMeta(ctx, meta.copy(applied = true))
+        return failure
     }
 
     // ---- 存取 ----
@@ -473,6 +518,7 @@ object UndoStore {
                     put("reversible", meta.reversible)
                     put("created_at", meta.createdAt)
                     put("note", meta.note)
+                    put("applied", meta.applied)
                     put("extra", meta.extra)
                 }.toString(),
             )
@@ -483,6 +529,10 @@ object UndoStore {
 
     private fun readMeta(ctx: ToolContext, id: String): Meta? {
         val dir = snapshotDir(ctx, id) ?: return null
+        return readMeta(dir)
+    }
+
+    private fun readMeta(dir: File): Meta? {
         val file = File(dir, "meta.json")
         if (!file.exists()) return null
         return try {
@@ -498,6 +548,7 @@ object UndoStore {
                 createdAt = obj["created_at"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L,
                 note = obj.stringOrNull("note").orEmpty(),
                 extra = kotlinx.serialization.json.Json.parseToJsonElement(extraText).jsonObject,
+                applied = obj["applied"]?.jsonPrimitive?.content == "true",
             )
         } catch (t: Throwable) {
             null

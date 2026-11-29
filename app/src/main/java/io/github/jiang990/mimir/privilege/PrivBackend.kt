@@ -1,13 +1,14 @@
 package io.github.jiang990.mimir.privilege
 
 /**
- * 特权档位，优先级 ROOT > SHIZUKU > ADB > RESTRICTED（design.md §5）。
- * ADB 档 M6 才实现，M1 只探测 Root / Shizuku。
+ * 特权档位，优先级 ROOT > SHIZUKU > RESTRICTED（design.md §5）。
+ *
+ * 没有 ADB 档：`adb forward` 之类的动作需要主机侧 adb server，设备本机无法提供，
+ * 该计划已废弃；`forward` 工具改为设备侧 socat 代理，跑在现有后端之上。
  */
 enum class Level(val label: String) {
     ROOT("Root"),
     SHIZUKU("Shizuku"),
-    ADB("ADB"),
     RESTRICTED("受限"),
 }
 

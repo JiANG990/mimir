@@ -1,35 +1,52 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
-import io.github.jiang990.mimir.privilege.Level
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * `forward`（dev / dangerous）——`adb forward` 端口转发（design.md §0.1 / §5）。
+ * `forward`（dev / dangerous）——**设备侧** TCP 端口转发（design.md §0.1 / §5）。
  *
- * 真实可用性（如实说明）：`adb forward` 是 **adb 主机侧** 的命令，必须有一个
- * 与设备 adbd 建立了连接的 ADB 客户端才能执行；设备本机上不存在这样的客户端，
- * 因此 Root / Shizuku 后端都**无法**创建转发。design.md §5 也把 `forward`
- * 归给 ADB 后端（M6 才接入）。
+ * 不是 `adb forward`：adb 的转发是主机侧 adb server 干的活，设备本机没有这样的客户端，
+ * Root / Shizuku 也变不出来。这里改成在设备上起一个 socat 代理进程，以当前特权后端身份运行：
  *
- * 所以当前实现：
- * - `list`：读 `/proc/net/tcp`、`/proc/net/tcp6`，返回监听中的端口（可选按 local 过滤）；
- * - `add` / `remove`：明确返回 error「当前后端不支持 forward」，不伪造成功。
+ * ```
+ * socat TCP-LISTEN:<local>,fork,reuseaddr,bind=127.0.0.1 TCP:<host>:<port>
+ * ```
+ *
+ * - 默认只 bind `127.0.0.1`（仅本机可达）；`allow_lan=true` 才 bind `0.0.0.0`，对局域网开放；
+ * - socat 必须已在设备上（`command -v socat`，或 `/data/local/tmp/socat` 可执行）；**不会自动下载安装**，
+ *   找不到就返回 `code="socat_not_available"`，绝不伪造成功；
+ * - 进程登记在进程内表 [forwards]（端口 → 条目），`remove` 按表杀进程并清理；
+ *   表不落盘，应用进程重启后条目丢失（残留进程需手工 kill）；
+ * - `list` 仍读 `/proc/net/tcp`、`/proc/net/tcp6` 列系统监听端口，并额外列出本工具建的转发。
  */
 object ForwardTool : MimirTool {
 
     override val name: String = "forward"
     override val description: String =
-        "端口转发查询：list 列出本机监听端口；add/remove 需要 ADB 后端（当前未接入，会明确报不支持）"
+        "端口转发：在设备侧建立 TCP 代理（socat）；默认仅监听 127.0.0.1，allow_lan=true 才会对局域网开放。" +
+            "list=列本机监听端口与已建转发 / add=建转发（需设备上有 socat）/ remove=按 local 端口删除转发"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.FORWARD)
+
+    /** 进程内转发登记表：local 端口 → 条目。进程生命周期即表生命周期。 */
+    private val forwards = ConcurrentHashMap<Int, ForwardEntry>()
+
+    /** host 允许的字符集：只放行主机名 / IPv4 / IPv6 字面量，杜绝 shell 注入。 */
+    private val REMOTE_HOST_PATTERN = Regex("^[A-Za-z0-9_.:%-]+$")
+
+    /** 端口合法区间；add 额外拒绝 0（socat 需要固定监听端口）。 */
+    private val PORT_RANGE = 0..65535
 
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
@@ -46,7 +63,11 @@ object ForwardTool : MimirTool {
                     is PortArg.Missing -> return "op=add 需要参数 local"
                     is PortArg.WrongType -> return wrongTypeMessage("local", localArg)
                     is PortArg.Invalid -> return "local 端口需在 0..65535（当前 ${localArg.raw}）"
-                    is PortArg.Ok -> Unit
+                    is PortArg.Ok -> {
+                        if (localArg.port == 0) {
+                            return "op=add 的 local 不能为 0：设备侧代理需要固定端口（自动分配端口无法登记/删除）"
+                        }
+                    }
                 }
                 if ("remote" !in args) return "op=add 需要参数 remote"
                 val remoteElement = args["remote"]
@@ -55,15 +76,19 @@ object ForwardTool : MimirTool {
                     return wrongTypeMessage(
                         "remote",
                         PortArg.WrongType(
-                            kind = remotePrimitive?.let { primitiveKind(it) } ?: "复合值",
-                            raw = remotePrimitive?.content ?: remoteElement?.toString().orEmpty(),
+                            kind = if (remotePrimitive?.isString == false) "布尔/数字" else "非字符串",
+                            raw = remoteElement.toString(),
                         ),
-                        expectInteger = false,
                     )
                 }
-                val remote = remotePrimitive.content.trim()
-                if (remote.isEmpty()) return "remote 不能为空（应为 tcp:<端口> / host:port 等）"
-                validateRemote(remote)?.let { return it }
+                validateRemote(remotePrimitive.content.trim())?.let { return it }
+                // allow_lan 可选，只接受真正的布尔值
+                val allowLanElement = args["allow_lan"] ?: return null
+                val allowLanPrimitive = allowLanElement as? JsonPrimitive
+                if (allowLanPrimitive == null || !allowLanPrimitive.isString && allowLanPrimitive.content !in setOf("true", "false")) {
+                    return "allow_lan 需为布尔值"
+                }
+                return null
             }
 
             "remove" -> {
@@ -78,76 +103,53 @@ object ForwardTool : MimirTool {
         return null
     }
 
-    /** 端口参数校验结果：区分「键不存在」「类型不对」「值域不对」，避免把类型错误报成参数缺失。 */
     private sealed class PortArg {
-        object Missing : PortArg()
-        class WrongType(val kind: String, val raw: String) : PortArg()
-        class Invalid(val raw: String) : PortArg()
-        class Ok(val port: Int) : PortArg()
+        data class Ok(val port: Int) : PortArg()
+        data class Missing(val key: String) : PortArg()
+        data class WrongType(val kind: String, val raw: String) : PortArg()
+        data class Invalid(val raw: String) : PortArg()
     }
 
-    /** 先看键是否存在，再要求「字符串整数」，最后校验 0..65535（0 = 自动分配）。 */
     private fun readPortArg(args: JsonObject, key: String): PortArg {
-        val element = args[key] ?: return PortArg.Missing
+        val element = args[key] ?: return PortArg.Missing(key)
         val primitive = element as? JsonPrimitive
-            ?: return PortArg.WrongType("复合值", element.toString())
+            ?: return PortArg.WrongType(kind = "非字符串", raw = element.toString())
         if (!primitive.isString) {
-            return PortArg.WrongType(primitiveKind(primitive), primitive.content)
+            return PortArg.WrongType(kind = if (primitive.content.toIntOrNull() != null) "数字" else "布尔", raw = primitive.content)
         }
         val raw = primitive.content
-        // 端口串要严格：不接受前导/尾随空格，也不接受前导零。
-        // 否则审批卡片上写 "08080"、实际监听 8080，审阅者看到的值和真实值不一致。
-        if (!raw.matches(Regex("^(0|[1-9]\\d{0,4})$"))) return PortArg.Invalid(raw)
-        val port = raw.toInt()
-        if (port !in PORT_RANGE) return PortArg.Invalid(raw)
+        val port = parsePort(raw) ?: return PortArg.Invalid(raw)
         return PortArg.Ok(port)
     }
 
-    private fun primitiveKind(primitive: JsonPrimitive): String {
-        if (primitive.isString) return "字符串"
-        return when (primitive.content.lowercase()) {
-            "true", "false" -> "布尔值"
-            "null" -> "null"
-            else -> "数字"
-        }
-    }
-
-    private fun wrongTypeMessage(key: String, arg: PortArg.WrongType, expectInteger: Boolean = true): String =
-        if (expectInteger) {
-            "$key 需为字符串整数（当前为${arg.kind} ${arg.raw}）；端口 ${PORT_RANGE.first}..${PORT_RANGE.last} 需以字符串传入"
-        } else {
-            "$key 需为字符串（当前为${arg.kind} ${arg.raw}）"
-        }
+    private fun wrongTypeMessage(key: String, arg: PortArg.WrongType): String =
+        "$key 需为字符串整数（当前为${arg.kind} ${arg.raw}）；端口 ${PORT_RANGE.first}..${PORT_RANGE.last} 需以字符串传入"
 
     /**
-     * remote 既可能是 adb 规格（tcp:8080 / tcp:host:8080 / localabstract:name 等），
-     * 也可能是裸的 host:port / port；这里按实际写法分别校验，不把合法用法拦死。
+     * remote 必须是 `host:port`（也接受 `tcp:host:port` 的写法，等价）。
+     *
+     * adb 专属规格（localabstract / localreserved / localfilesystem / jdwp / udp）在这里没有意义，
+     * 明确拒绝而不是静默当成 host 处理。
      */
     private fun validateRemote(remote: String): String? {
-        val knownSpecs = setOf("tcp", "udp", "localabstract", "localreserved", "localfilesystem", "jdwp")
-        val prefix = remote.substringBefore(':', missingDelimiterValue = "").lowercase()
-        if (prefix in knownSpecs) {
-            val rest = remote.substringAfter(':', missingDelimiterValue = "")
-            if (rest.isBlank()) return "remote 非法：$remote（应为 $prefix:<值>）"
-            if (prefix == "tcp" || prefix == "udp") {
-                val portText = rest.substringAfterLast(':')
-                if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 0..65535，tcp:0 表示自动分配）"
-                if (rest.contains(':') && rest.substringBeforeLast(':').isBlank()) {
-                    return "remote host 不能为空：$remote"
-                }
-            }
-            return null
+        if (remote.isBlank()) return "remote 不能为空"
+        val body = remote.removePrefix("tcp:").ifBlank { remote }
+        val lower = body.lowercase()
+        if (lower.startsWith("localabstract:") || lower.startsWith("localreserved:") ||
+            lower.startsWith("localfilesystem:") || lower.startsWith("jdwp:") || lower.startsWith("udp:")
+        ) {
+            return "remote 非法：$remote（设备侧 socat 代理只支持 host:port，不支持 adb 专属规格）"
         }
-        if (remote.contains(':')) {
-            val host = remote.substringBeforeLast(':')
-            val portText = remote.substringAfterLast(':')
-            if (host.isBlank()) return "remote host 不能为空：$remote"
-            if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 0..65535，tcp:0 表示自动分配）"
-            return null
+        val colon = body.lastIndexOf(':')
+        if (colon <= 0 || colon == body.lastIndex) {
+            return "remote 非法：$remote（应为 host:port，如 10.0.0.5:3306）"
         }
-        if (parsePort(remote) == null) {
-            return "remote 非法：$remote（应为 host:port / tcp:port 等，端口 0..65535）"
-        }
+        val host = body.substring(0, colon).trim().trim('[', ']')
+        val portText = body.substring(colon + 1).trim()
+        if (host.isEmpty()) return "remote host 不能为空：$remote"
+        if (!REMOTE_HOST_PATTERN.matches(host)) return "remote host 含非法字符：$host"
+        val port = parsePort(portText) ?: return "remote 端口非法：$remote（应为 1..65535）"
+        if (port == 0) return "remote 端口不能为 0：$remote"
         return null
     }
 
@@ -158,21 +160,26 @@ object ForwardTool : MimirTool {
                 put("type", "string")
                 put("enum", buildJsonArray {
                     listOf("list", "add", "remove").forEach {
-                        add(kotlinx.serialization.json.JsonPrimitive(it))
+                        add(JsonPrimitive(it))
                     }
                 })
-                put("description", "list=列监听端口 / add=创建转发（需 ADB 后端）/ remove=删除转发（需 ADB 后端）")
+                put("description", "list=列本机监听端口与已建转发 / add=建设备侧 TCP 代理 / remove=按 local 端口删除转发")
             }
             putJsonObject("local") {
                 put("type", "string")
-                put("description", "本地端口，字符串整数 0..65535（0 = 自动分配；请传字符串，如 \"8080\"）")
+                put("description", "本机监听端口，字符串整数 1..65535（add/remove 必填；add 不接受 0）")
             }
             putJsonObject("remote") {
                 put("type", "string")
-                put("description", "远端地址字符串（如 tcp:8080、tcp:0、host:port、localabstract:xxx）；仅 add 使用")
+                put("description", "目标地址 host:port（仅 add 使用；如 10.0.0.5:3306、tcp:10.0.0.5:3306）")
+            }
+            putJsonObject("allow_lan") {
+                put("type", "boolean")
+                put("description", "为 true 时监听 0.0.0.0（对局域网开放）；默认 false 只监听 127.0.0.1")
+                put("default", false)
             }
         }
-        put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
+        put("required", buildJsonArray { add(JsonPrimitive("op")) })
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
@@ -183,36 +190,154 @@ object ForwardTool : MimirTool {
 
         return when (op) {
             "list" -> list(ctx, local)
-            "add" -> unsupported(ctx, op, local, remote)
-            "remove" -> unsupported(ctx, op, local, remote)
+            "add" -> add(ctx, local, remote, args.booleanOrNull("allow_lan") ?: false)
+            "remove" -> remove(ctx, local)
             else -> ToolResult.error("不支持的 op：$op（可选 list|add|remove）")
         }
     }
 
-    private fun unsupported(ctx: ToolContext, op: String, local: String?, remote: String?): ToolResult {
-        val reason = if (ctx.backend.level == Level.ADB) {
-            "ADB 后端的 forward 尚未接入（design.md §5 规划在 M6）"
-        } else {
-            "当前后端（${ctx.backend.level.label}）不支持 forward：adb forward 是主机侧命令，" +
-                "设备本机没有与 adbd 连接的 ADB 客户端，Root/Shizuku 也无法创建转发"
+    // ---------------------------------------------------------------- add
+
+    private suspend fun add(ctx: ToolContext, local: String?, remote: String?, allowLan: Boolean): ToolResult {
+        val localPort = local?.let { parsePort(it) }
+            ?: return ToolResult.error("op=add 需要合法的 local 端口（1..65535）")
+        if (localPort == 0) return ToolResult.error("op=add 的 local 不能为 0：设备侧代理需要固定端口")
+        val remoteSpec = remote ?: return ToolResult.error("op=add 需要 remote（host:port）")
+
+        val body = remoteSpec.removePrefix("tcp:")
+        val colon = body.lastIndexOf(':')
+        if (colon <= 0 || colon == body.lastIndex) {
+            return ToolResult.error("remote 非法：$remoteSpec（应为 host:port）")
         }
-        return ToolResult.error(
+        val host = body.substring(0, colon).trim().trim('[', ']')
+        val remotePort = parsePort(body.substring(colon + 1)) ?: return ToolResult.error("remote 端口非法：$remoteSpec")
+
+        val socat = resolveSocat(ctx) ?: return socatNotAvailable(ctx, localPort, remoteSpec)
+
+        val bindAddress = if (allowLan) "0.0.0.0" else "127.0.0.1"
+        val command = "nohup ${quote(socat)} TCP-LISTEN:$localPort,fork,reuseaddr,bind=$bindAddress " +
+            "TCP:$host:$remotePort >/dev/null 2>&1 & echo \$!"
+
+        val result = ctx.shell.run(command, timeoutMs = 8_000)
+        if (result.timedOut || result.busy) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "socat_start_timeout")
+                    put("op", "add")
+                    put("local", localPort)
+                    put("remote", "$host:$remotePort")
+                    put("command", command)
+                    put("reason", if (result.timedOut) "启动 socat 超时（8s）" else "shell 通道忙，本次未执行")
+                }.toString(),
+            )
+        }
+        val pid = result.stdout.trim().lineSequence().lastOrNull { it.trim().toIntOrNull() != null }
+            ?.trim()?.toIntOrNull()
+
+        val entry = ForwardEntry(
+            localPort = localPort,
+            bindAddress = bindAddress,
+            remoteHost = host,
+            remotePort = remotePort,
+            pid = pid,
+            command = command,
+        )
+        forwards[localPort] = entry
+
+        return ToolResult.ok(
             buildJsonObject {
-                put("error", "端口转发不可用")
-                put("supported", false)
-                put("op", op)
-                put("backend", ctx.backend.level.label)
-                put("local", local ?: "")
-                put("remote", remote ?: "")
-                put("reason", reason)
-                put("hint", "需要转发时请改用外部 adb：在电脑上执行 adb forward tcp:<local> <remote>")
+                put("code", "ok")
+                put("op", "add")
+                put("local", localPort)
+                put("bind", bindAddress)
+                put("remote", "$host:$remotePort")
+                put("allow_lan", allowLan)
+                if (pid == null) put("pid", JsonNull) else put("pid", pid)
+                put("command", command)
+                put("socat", socat)
+                put("note",
+                    "设备侧 socat TCP 代理已启动（运行在 ${ctx.backend.level.label} 身份下）；" +
+                        "登记表只在应用进程内，进程重启后条目会丢失，残留进程需手工 kill")
+                if (allowLan) put("warning", "监听 0.0.0.0：同网段设备都能访问该端口")
             }.toString(),
         )
     }
 
+    /** 找 socat：优先 PATH 里的，其次 /data/local/tmp/socat。找不到返回 null（不自动安装）。 */
+    private suspend fun resolveSocat(ctx: ToolContext): String? {
+        val probe = ctx.shell.run(
+            "command -v socat 2>/dev/null; [ -x /data/local/tmp/socat ] && echo /data/local/tmp/socat",
+            timeoutMs = 5_000,
+        )
+        if (probe.timedOut || probe.busy) return null
+        return probe.stdout.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.contains("not found") }
+    }
+
+    private fun socatNotAvailable(ctx: ToolContext, localPort: Int, remote: String): ToolResult =
+        ToolResult.error(
+            buildJsonObject {
+                put("code", "socat_not_available")
+                put("op", "add")
+                put("local", localPort)
+                put("remote", remote)
+                put("backend", ctx.backend.level.label)
+                put("reason", "设备上找不到 socat：command -v socat 无输出，/data/local/tmp/socat 不存在或不可执行")
+                put("hint",
+                    "请自行在设备上提供 socat 可执行文件（例如放到 /data/local/tmp/socat 并 chmod 755）后重试；" +
+                        "本工具不会自动下载或安装任何东西")
+            }.toString(),
+        )
+
+    // ---------------------------------------------------------------- remove
+
+    private suspend fun remove(ctx: ToolContext, local: String?): ToolResult {
+        val localPort = local?.let { parsePort(it) }
+            ?: return ToolResult.error("op=remove 需要合法的 local 端口")
+        val entry = forwards.remove(localPort)
+            ?: return ToolResult.error(
+                buildJsonObject {
+                    put("code", "forward_not_found")
+                    put("op", "remove")
+                    put("local", localPort)
+                    put("reason", "没有该端口的转发记录（只清理本进程建立过的转发；系统监听端口不归本工具管）")
+                }.toString(),
+            )
+
+        val pid = entry.pid
+            ?: return ToolResult.ok(
+                buildJsonObject {
+                    put("code", "no_pid")
+                    put("op", "remove")
+                    put("local", localPort)
+                    put("removed", false)
+                    put("note", "登记条目里没有 pid（启动时没解析到），已从登记表移除，进程可能需要手工 kill")
+                }.toString(),
+            )
+
+        ctx.shell.run("kill $pid", timeoutMs = 5_000)
+        val alive = ctx.shell.run("kill -0 $pid 2>/dev/null && echo alive", timeoutMs = 5_000)
+        val stillAlive = alive.stdout.contains("alive")
+
+        return ToolResult.ok(
+            buildJsonObject {
+                put("code", "ok")
+                put("op", "remove")
+                put("local", localPort)
+                put("pid", pid)
+                put("removed", !stillAlive)
+                if (stillAlive) put("note", "kill $pid 后进程仍在；可能需要特权身份手动 kill -9")
+            }.toString(),
+        )
+    }
+
+    // ---------------------------------------------------------------- list
+
     private suspend fun list(ctx: ToolContext, local: String?): ToolResult {
         val result = ctx.shell.run("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null", timeoutMs = 10_000)
         if (result.timedOut) return ToolResult.error("读取 /proc/net/tcp 超时")
+        if (result.busy) return ToolResult.error("shell 通道忙，未能读取 /proc/net/tcp")
         if (result.exitCode != 0 || result.stdout.isBlank()) {
             return ToolResult.error(
                 buildJsonObject {
@@ -232,6 +357,10 @@ object ForwardTool : MimirTool {
             .take(500)
             .toList()
 
+        val tracked = forwards.values
+            .filter { wantedPort == null || it.localPort == wantedPort }
+            .sortedBy { it.localPort }
+
         return ToolResult.ok(
             buildJsonObject {
                 put("backend", ctx.backend.level.label)
@@ -247,7 +376,20 @@ object ForwardTool : MimirTool {
                     }
                 })
                 put("count", listeners.size)
-                put("note", "forward 的 add/remove 需要 ADB 后端；这里只报告本机监听端口")
+                put("forwards", buildJsonArray {
+                    tracked.forEach { entry ->
+                        add(buildJsonObject {
+                            put("local", entry.localPort)
+                            put("bind", entry.bindAddress)
+                            put("remote", "${entry.remoteHost}:${entry.remotePort}")
+                            if (entry.pid == null) put("pid", JsonNull) else put("pid", entry.pid)
+                            put("command", entry.command)
+                        })
+                    }
+                })
+                put("forward_count", tracked.size)
+                put("note",
+                    "listeners 来自 /proc/net/tcp；forwards 是本进程用 socat 建的设备侧代理（默认只监听 127.0.0.1）")
             }.toString(),
         )
     }
@@ -257,6 +399,15 @@ object ForwardTool : MimirTool {
         val address: String,
         val protocol: String,
         val uid: Int,
+    )
+
+    private data class ForwardEntry(
+        val localPort: Int,
+        val bindAddress: String,
+        val remoteHost: String,
+        val remotePort: Int,
+        val pid: Int?,
+        val command: String,
     )
 
     /**
@@ -281,9 +432,6 @@ object ForwardTool : MimirTool {
         val protocol = if (ipHex.length == 32) "tcp6" else "tcp"
         return Listener(port, address, protocol, uid)
     }
-
-    /** 端口合法区间：0 在 adb forward 里表示自动分配。 */
-    private val PORT_RANGE = 0..65535
 
     private fun hexToIpv4(hex: String): String {
         val value = hex.toLongOrNull(16) ?: return hex
@@ -310,7 +458,7 @@ object ForwardTool : MimirTool {
     /**
      * 接受纯端口号，或 `tcp:8080` / `tcp:8080->tcp:80` 这类写法，取其中第一个数字。
      *
-     * 纯数字串按严格解析：`"12abc"` 这种带尾部垃圾的输入不接受，避免 `forward add` 把
+     * 纯数字串按严格解析：`"12abc"` 这种带尾部垃圾的输入不接受，避免把
      * 一个看起来像端口的错误参数当成合法值转发出去。
      */
     private fun parsePort(text: String): Int? {
@@ -318,4 +466,7 @@ object ForwardTool : MimirTool {
         trimmed.toIntOrNull()?.let { return it.takeIf { port -> port in PORT_RANGE } }
         return Regex("(\\d{1,5})").find(trimmed)?.value?.toIntOrNull()?.takeIf { it in PORT_RANGE }
     }
+
+    private fun quote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
 }

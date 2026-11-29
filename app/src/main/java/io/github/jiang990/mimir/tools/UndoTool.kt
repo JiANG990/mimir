@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +37,19 @@ object UndoTool : MimirTool {
             if (id.isNullOrBlank()) return "op=apply 需要参数 undo_id"
             // UndoStore 生成格式：yyyyMMdd-HHmmss-<自增序号>
             if (!UNDO_ID_REGEX.matches(id)) return "undo_id 格式非法：$id（应为 YYYYMMDD-HHMMSS-N）"
+            // 存在性/已执行/过期判定必须发生在签发批准令牌之前：
+            // 否则不存在的 undo_id 也会得到一张 approval_required 卡片。
+            // validate() 没有 ToolContext，只能拿 Application 的 cacheDir 去读撤销目录；
+            // 拿不到上下文时退回原行为，由 apply() 再次兜底。
+            val cacheDir = runCatching { MimirApp.instance.cacheDir }.getOrNull()
+            if (cacheDir != null) {
+                when (UndoStore.check(cacheDir, id)) {
+                    UndoStore.UndoState.MISSING -> return "undo_not_found: 撤销记录不存在：$id"
+                    UndoStore.UndoState.APPLIED -> return "undo_already_applied: 该撤销点已执行"
+                    UndoStore.UndoState.EXPIRED -> return "undo_expired: 撤销点已过期（保留 24 小时）"
+                    UndoStore.UndoState.OK -> Unit
+                }
+            }
         }
         return null
     }
@@ -52,7 +66,8 @@ object UndoTool : MimirTool {
             }
             putJsonObject("undo_id") {
                 put("type", "string")
-                put("description", "apply 必填：破坏性操作返回的 undo_id")
+                put("description", "apply 必填：破坏性操作返回的 undo_id（格式 YYYYMMDD-HHMMSS-N）")
+                put("minLength", 1)
             }
         }
         put("required", buildJsonArray { add(JsonPrimitive("op")) })

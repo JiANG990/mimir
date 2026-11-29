@@ -1,7 +1,7 @@
 package io.github.jiang990.mimir.privilege
 
 /**
- * 受限档：无 Root / Shizuku / ADB 时的兜底（design.md §5 第四档）。
+ * 受限档：无 Root / Shizuku 时的兜底（design.md §5 第四档）。
  * M1 不实现无障碍与 MediaProjection，所以能力集为空：网关仍能启动、接受连接，
  * 但 `tools/list` 为空，避免返回注定失败的工具。
  */

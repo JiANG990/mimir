@@ -294,6 +294,64 @@ object SelfCheckTool : MimirTool {
             }
         }
 
+        // ---- 跨工具一致性断言 ----
+        // schema 自检只能保证「同一个工具内部自洽」，管不住「同类参数在不同工具里走了不同校验」。
+        // 这类漏检在历史缺陷里反复出现（file 修好了，download 的 path 还漏着），
+        // 所以用同一份探针把「路径必须过保护判定」「非法内容必须在签令牌前被拒」
+        // 「状态必须查存在性」在多处一起断言，任何一处退化都会在这里报出来。
+        listOf("/data/adb/x", "/system/x", "/proc/x", "/").forEach { probe ->
+            results.add(assertCase("path_policy:file:write:$probe") {
+                val reason = FileTool.validate(
+                    buildJsonObject {
+                        put("op", "write")
+                        put("path", probe)
+                        put("data_b64", "aGk=")
+                    },
+                )
+                if (reason.isNullOrBlank()) "file write 未拦截受保护路径 $probe" else null
+            })
+            results.add(assertCase("path_policy:download:$probe") {
+                val reason = DownloadTool.validate(
+                    buildJsonObject {
+                        put("url", "https://example.com/x.bin")
+                        put("path", probe)
+                    },
+                )
+                if (reason.isNullOrBlank()) "download 的 path 未拦截受保护路径 $probe" else null
+            })
+        }
+
+        results.add(assertCase("content:file:write:bad_base64") {
+            val reason = FileTool.validate(
+                buildJsonObject {
+                    put("op", "write")
+                    put("path", "/data/local/tmp/selfcheck_probe.bin")
+                    put("data_b64", "!!!notbase64!!!")
+                },
+            )
+            if (reason.isNullOrBlank()) "file write 接受了非法 Base64 的 data_b64" else null
+        })
+
+        results.add(assertCase("content:job:start:cmd_too_long") {
+            val reason = JobTool.validate(
+                buildJsonObject {
+                    put("op", "start")
+                    put("cmd", "x".repeat(65_537))
+                },
+            )
+            if (reason.isNullOrBlank()) "job start 接受了超过上限的 cmd" else null
+        })
+
+        results.add(assertCase("existence:undo:apply:missing_id") {
+            val reason = UndoTool.validate(
+                buildJsonObject {
+                    put("op", "apply")
+                    put("undo_id", "20260101-000000-1")
+                },
+            )
+            if (reason.isNullOrBlank()) "undo apply 对不存在的撤销点签发了批准令牌" else null
+        })
+
         val total = results.size
         val failed = results.count { !it.ok }
         val passed = total - failed
