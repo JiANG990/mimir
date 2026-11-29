@@ -16,6 +16,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -139,6 +140,28 @@ class ToolRegistry(
             LogBus.add(
                 LogEntry(level = LogLevel.WARN, sourceIp = sourceIp, tool = tool.name, summary = text, isError = true)
             )
+            return ToolResult.error(text)
+        }
+
+        // 未知参数一律拒绝：以前 `ui {"windows":true}` 这种 schema 里根本没有的参数会被静默吞掉，
+        // 调用方看到「没报错」就以为功能生效了。按每个工具自己声明的 properties 做白名单。
+        val declaredKeys = try {
+            tool.inputSchema()["properties"]
+                ?.let { kotlinx.serialization.json.Json.parseToJsonElement(it.toString()).jsonObject }
+                ?.keys ?: emptySet()
+        } catch (t: Throwable) {
+            emptySet()
+        }
+        val unknownKeys = args.keys - declaredKeys - setOf("confirm")
+        if (unknownKeys.isNotEmpty()) {
+            val text = buildJsonObject {
+                put("code", "invalid_arguments")
+                put("tool", tool.name)
+                put("error", "未知参数：${unknownKeys.joinToString(",")}")
+                put("allowed", buildJsonArray { declaredKeys.sorted().forEach { add(JsonPrimitive(it)) } })
+                put("note", "参数未在 schema 中声明，未签发批准令牌；该参数不会生效，以前的版本会静默忽略它")
+            }.toString()
+            LogBus.warn("未知参数：${tool.name} / ${unknownKeys.joinToString(",")}", sourceIp, tool.name)
             return ToolResult.error(text)
         }
 
