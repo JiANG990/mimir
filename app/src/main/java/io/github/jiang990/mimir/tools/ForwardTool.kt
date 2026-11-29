@@ -45,8 +45,16 @@ object ForwardTool : MimirTool {
     /** host 允许的字符集：只放行主机名 / IPv4 / IPv6 字面量，杜绝 shell 注入。 */
     private val REMOTE_HOST_PATTERN = Regex("^[A-Za-z0-9_.:%-]+$")
 
-    /** 端口合法区间；add 额外拒绝 0（socat 需要固定监听端口）。 */
-    private val PORT_RANGE = 0..65535
+    /** 端口合法区间：0 拒绝（socat 需要固定监听端口，0 也无法作为转发表的键）。 */
+    private val PORT_RANGE = 1..65535
+
+    /**
+     * 规范端口写法：可选前导 0 只有 "0" 本身，其余必须 [1-9] 开头、最多 5 位。
+     *
+     * 不做 trim、不认正号/小数点/十六进制：转发表键是 Int，只要接受任何非精确写法，
+     * `add` 与 `remove` 的键匹配就会出现歧义（例如 "8090" 与 "8090.0"）。
+     */
+    private val CANONICAL_PORT = Regex("^(0|[1-9]\\d{0,4})$")
 
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
@@ -62,12 +70,8 @@ object ForwardTool : MimirTool {
                 when (val localArg = readPortArg(args, "local")) {
                     is PortArg.Missing -> return "op=add 需要参数 local"
                     is PortArg.WrongType -> return wrongTypeMessage("local", localArg)
-                    is PortArg.Invalid -> return "local 端口需在 0..65535（当前 ${localArg.raw}）"
-                    is PortArg.Ok -> {
-                        if (localArg.port == 0) {
-                            return "op=add 的 local 不能为 0：设备侧代理需要固定端口（自动分配端口无法登记/删除）"
-                        }
-                    }
+                    is PortArg.Invalid -> return "local 端口非法：${localArg.raw}（应为十进制整数 1..65535，不接受前导零、正号或小数点）"
+                    is PortArg.Ok -> Unit
                 }
                 if ("remote" !in args) return "op=add 需要参数 remote"
                 val remoteElement = args["remote"]
@@ -95,7 +99,7 @@ object ForwardTool : MimirTool {
                 when (val localArg = readPortArg(args, "local")) {
                     is PortArg.Missing -> return "op=remove 需要参数 local"
                     is PortArg.WrongType -> return wrongTypeMessage("local", localArg)
-                    is PortArg.Invalid -> return "local 端口需在 0..65535（当前 ${localArg.raw}）"
+                    is PortArg.Invalid -> return "local 端口非法：${localArg.raw}（应为十进制整数 1..65535，不接受前导零、正号或小数点）"
                     is PortArg.Ok -> Unit
                 }
             }
@@ -145,11 +149,11 @@ object ForwardTool : MimirTool {
             return "remote 非法：$remote（应为 host:port，如 10.0.0.5:3306）"
         }
         val host = body.substring(0, colon).trim().trim('[', ']')
-        val portText = body.substring(colon + 1).trim()
+        // 不做 trim：remote 端口与 local 用同一套规范写法，非精确写法直接拒
+        val portText = body.substring(colon + 1)
         if (host.isEmpty()) return "remote host 不能为空：$remote"
         if (!REMOTE_HOST_PATTERN.matches(host)) return "remote host 含非法字符：$host"
-        val port = parsePort(portText) ?: return "remote 端口非法：$remote（应为 1..65535）"
-        if (port == 0) return "remote 端口不能为 0：$remote"
+        parsePort(portText) ?: return "remote 端口非法：$remote（应为十进制整数 1..65535，不接受前导零、正号或小数点）"
         return null
     }
 
@@ -167,7 +171,7 @@ object ForwardTool : MimirTool {
             }
             putJsonObject("local") {
                 put("type", "string")
-                put("description", "本机监听端口，字符串整数 1..65535（add/remove 必填；add 不接受 0）")
+                put("description", "本机监听端口，十进制整数 1..65535（add/remove 必填）；不接受前导零、正号、小数点或尾随空格")
             }
             putJsonObject("remote") {
                 put("type", "string")
@@ -185,8 +189,9 @@ object ForwardTool : MimirTool {
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（list|add|remove）")
-        val local = args.stringOrNull("local")?.trim()?.takeIf { it.isNotBlank() }
-        val remote = args.stringOrNull("remote")?.trim()?.takeIf { it.isNotBlank() }
+        val local = args.stringOrNull("local")?.takeIf { it.isNotBlank() }
+        // remote 同样不做 trim：端口写法必须精确，validate() 已按同一套规则拦过
+        val remote = args.stringOrNull("remote")?.takeIf { it.isNotBlank() }
 
         return when (op) {
             "list" -> list(ctx, local)
@@ -201,7 +206,7 @@ object ForwardTool : MimirTool {
     private suspend fun add(ctx: ToolContext, local: String?, remote: String?, allowLan: Boolean): ToolResult {
         val localPort = local?.let { parsePort(it) }
             ?: return ToolResult.error("op=add 需要合法的 local 端口（1..65535）")
-        if (localPort == 0) return ToolResult.error("op=add 的 local 不能为 0：设备侧代理需要固定端口")
+
         val remoteSpec = remote ?: return ToolResult.error("op=add 需要 remote（host:port）")
 
         val body = remoteSpec.removePrefix("tcp:")
@@ -462,9 +467,10 @@ object ForwardTool : MimirTool {
      * 一个看起来像端口的错误参数当成合法值转发出去。
      */
     private fun parsePort(text: String): Int? {
-        val trimmed = text.trim()
-        trimmed.toIntOrNull()?.let { return it.takeIf { port -> port in PORT_RANGE } }
-        return Regex("(\\d{1,5})").find(trimmed)?.value?.toIntOrNull()?.takeIf { it in PORT_RANGE }
+        // 精确匹配：不 trim、不取子串，避免 "8080 " / "08080" / "+8080" / "8080.0" 混进键
+        if (!CANONICAL_PORT.matches(text)) return null
+        val port = text.toIntOrNull() ?: return null
+        return port.takeIf { it in PORT_RANGE }
     }
 
     private fun quote(value: String): String =

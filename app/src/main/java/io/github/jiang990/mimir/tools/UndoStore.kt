@@ -43,6 +43,16 @@ object UndoStore {
         val note: String,
     )
 
+    /** [apply] 的结果：error 为空表示成功；状态不符时带 code/expected/actual 结构化字段。 */
+    class ApplyResult(
+        val error: String? = null,
+        val code: String? = null,
+        val expected: String? = null,
+        val actual: String? = null,
+    ) {
+        val ok: Boolean get() = error == null
+    }
+
     private data class Meta(
         val id: String,
         val tool: String,
@@ -102,7 +112,7 @@ object UndoStore {
     suspend fun snapshot(ctx: ToolContext, tool: MimirTool, args: JsonObject): Snapshot {
         cleanup(ctx)
         val op = args.stringOrNull("op")?.trim()?.lowercase().orEmpty()
-        return when (tool.name) {
+        val created = when (tool.name) {
             "file" -> when (op) {
                 "write" -> snapshotFileWrite(ctx, args)
                 "delete" -> snapshotFileDelete(ctx, args)
@@ -114,6 +124,21 @@ object UndoStore {
             }
             "pkg_manage" -> snapshotPkg(ctx, op, args)
             else -> Snapshot(null, false, "该工具没有快照能力，执行后不可自动回滚")
+        }
+        return withWriteResult(ctx, created)
+    }
+
+    /**
+     * reversible 必须由「快照是否真的落盘」计算：writeMeta 失败时 meta.json 不存在，
+     * 调用方与 undo list 都不能再看到 reversible:true 的假承诺。
+     */
+    private fun withWriteResult(ctx: ToolContext, created: Snapshot): Snapshot {
+        val id = created.undoId ?: return Snapshot(null, false, created.note)
+        val dir = snapshotDir(ctx, id) ?: return Snapshot(null, false, "快照目录非法，本次操作不可回滚")
+        return if (File(dir, "meta.json").exists()) {
+            Snapshot(id, created.reversible, created.note)
+        } else {
+            Snapshot(null, false, "快照写入失败，本次操作没有可用的撤销点")
         }
     }
 
@@ -134,7 +159,8 @@ object UndoStore {
                             put("path", path)
                             put("existed_before", existed)
                             put("old_size", if (existed) f.length() else 0L)
-                            put("reversible", true)
+                            // 超过备份上限的文件覆盖后无法回滚，预览要给计算结果而不是常量
+                            put("reversible", !existed || f.length() <= MAX_BACKUP_BYTES)
                         }
                     }
                     "delete" -> {
@@ -179,18 +205,20 @@ object UndoStore {
                 "settings" -> if (op == "put") {
                     val ns = args.stringOrNull("ns").orEmpty()
                     val key = args.stringOrNull("key").orEmpty()
-                    val before = try {
-                        val r = ctx.shell.run("settings get $ns '$key' 2>/dev/null", 5_000)
-                        r.stdout.trim().takeIf { it.isNotEmpty() && it != "null" }
+                    val read = try {
+                        ctx.shell.run("settings get $ns '$key' 2>/dev/null", 5_000)
                     } catch (t: Throwable) {
                         null
                     }
+                    val readOk = read != null && !read.timedOut && read.exitCode == 0
+                    val before = read?.stdout?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
                     buildJsonObject {
                         put("operation", "修改设置")
                         put("key", "$ns/$key")
                         put("value_before", before ?: "（未设置）")
                         put("value_after", args.stringOrNull("value") ?: "")
-                        put("reversible", true)
+                        // 读不到原值就不会生成可用撤销点，预览不能承诺可回滚
+                        put("reversible", readOk)
                     }
                 } else null
                 "pkg_manage" -> {
@@ -358,17 +386,22 @@ object UndoStore {
         val ns = args.stringOrNull("ns")?.trim().orEmpty()
         val key = args.stringOrNull("key")?.trim().orEmpty()
         val newValue = args.stringOrNull("value") ?: ""
-        val current = try {
-            val r = ctx.shell.run("settings get $ns '$key' 2>/dev/null", 5_000)
-            val raw = r.stdout.trim()
-            if (r.exitCode == 0 && raw.isNotEmpty() && raw != "null") raw else null
+        val read = try {
+            ctx.shell.run("settings get $ns '$key' 2>/dev/null", 5_000)
         } catch (t: Throwable) {
             null
         }
+        // 读不到原值时 undo 只能猜成「删除该设置」，会把用户既有值抹掉：
+        // 这种情况不写撤销点，并在结果里明确本次修改不可回滚。
+        if (read == null || read.timedOut || read.exitCode != 0) {
+            return Snapshot(null, false, "读取原值失败，未创建撤销点（本次修改不可回滚）")
+        }
+        val raw = read.stdout.trim()
+        val current = raw.takeIf { it.isNotEmpty() && it != "null" }
         val extra = buildJsonObject {
             put("ns", ns)
             put("key", key)
-            put("value_before", current?.let { JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull)
+            put("value_before", current?.let { JsonPrimitive(it) } ?: JsonNull)
             put("value_after", newValue)
             put("existed_before", current != null)
         }
@@ -381,23 +414,24 @@ object UndoStore {
         return Snapshot(id, true, if (current == null) "原值不存在，撤销=删除" else "原值已记录")
     }
 
+
     private suspend fun snapshotPkg(ctx: ToolContext, op: String, args: JsonObject): Snapshot {
         val pkg = args.stringOrNull("package")?.trim().orEmpty()
-        val enabled = try {
-            val r = ctx.shell.run("pm list packages -e '$pkg' 2>/dev/null", 5_000)
-            r.stdout.contains(pkg)
-        } catch (t: Throwable) {
-            false
-        }
+        // 状态必须在执行前读取；读失败不能退化成 enabled=false —— 那样 undo list 会出现
+        // 一条与设备实际状态脱节的记录（外部实测的 riderMode 就属于这一类）。
+        val enabledBefore = readPkgEnabled(ctx, pkg)
         val extra = buildJsonObject {
             put("package", pkg)
             put("op", op)
-            put("enabled_before", enabled)
+            if (enabledBefore != null) put("enabled_before", enabledBefore == "enabled")
             if (args.booleanOrNull("clear") == true) put("clear_data", true)
         }
         val id = newId()
         return when (op) {
             "disable", "enable" -> {
+                if (enabledBefore == null) {
+                    return Snapshot(null, false, "读取包启用状态失败（包可能不存在），未创建撤销点")
+                }
                 writeMeta(ctx, Meta(id, "pkg_manage", op, pkg, "pkg_enabled_state", true, now(),
                     "已记录启用状态，可用 undo 还原", extra))
                 Snapshot(id, true, "启用状态可还原")
@@ -419,6 +453,23 @@ object UndoStore {
             }
         }
     }
+
+    /** 读包当前启用状态：enabled / disabled；包不存在或读取失败返回 null。 */
+    private suspend fun readPkgEnabled(ctx: ToolContext, pkg: String): String? {
+        val enabled = ctx.shell.run("pm list packages -e '$pkg' 2>/dev/null", 5_000)
+        val disabled = ctx.shell.run("pm list packages -d '$pkg' 2>/dev/null", 5_000)
+        if (enabled.timedOut || disabled.timedOut || enabled.exitCode != 0 || disabled.exitCode != 0) {
+            return null
+        }
+        fun listed(out: String): Boolean =
+            out.lineSequence().any { it.trim() == "package:$pkg" }
+        return when {
+            listed(enabled.stdout) -> "enabled"
+            listed(disabled.stdout) -> "disabled"
+            else -> null
+        }
+    }
+
 
     /** 执行失败时丢弃预留的快照，避免 undo list 被失败操作污染。 */
     fun discard(ctx: ToolContext, snapshot: Snapshot) {
@@ -453,13 +504,24 @@ object UndoStore {
             }
         }
 
-    /** 执行撤销；返回 null 表示成功，否则返回失败原因。 */
-    suspend fun apply(ctx: ToolContext, undoId: String): String? {
-        if (!UNDO_ID_REGEX.matches(undoId)) return "undo_id 格式非法：$undoId"
-        val meta = readMeta(ctx, undoId) ?: return "undo_id 不存在或已过期：$undoId"
-        if (meta.applied) return "该撤销点已执行"
-        if (now() - meta.createdAt > TTL_MS) return "undo_id 已过期（保留 ${TTL_MS / 3_600_000} 小时）"
-        val dir = snapshotDir(ctx, meta.id) ?: return "undo_id 格式非法：${meta.id}"
+    /**
+     * 执行撤销。error 为 null 表示成功；状态不符返回 code=undo_state_mismatch
+     * 与 expected/actual（不执行、不写 applied，撤销点仍可留待人工处理）。
+     *
+     * 判定顺序与 validate() 一致：格式 → 不存在 → 已执行 → 已过期 → 状态不符。
+     */
+    suspend fun apply(ctx: ToolContext, undoId: String): ApplyResult {
+        if (!UNDO_ID_REGEX.matches(undoId)) return ApplyResult("undo_id 格式非法：$undoId")
+        val meta = readMeta(ctx, undoId) ?: return ApplyResult("undo_id 不存在或已过期：$undoId")
+        if (meta.applied) return ApplyResult("该撤销点已执行")
+        if (now() - meta.createdAt > TTL_MS) {
+            return ApplyResult("undo_id 已过期（保留 ${TTL_MS / 3_600_000} 小时）")
+        }
+        val dir = snapshotDir(ctx, meta.id) ?: return ApplyResult("undo_id 格式非法：${meta.id}")
+
+        // 第四态：先比对设备当前状态与撤销点前提，不符则拒绝且不消耗撤销点。
+        stateMismatch(ctx, meta)?.let { return it }
+
         val failure: String? = when (meta.kind) {
             "file_new" -> {
                 // 必须走特权通道：撤销删除若用应用身份，就会出现「写得进去、删不掉」
@@ -468,7 +530,7 @@ object UndoStore {
             }
             "file_backup" -> {
                 val backup = File(dir, "backup.bin")
-                if (!backup.exists()) return "备份文件已丢失：${backup.absolutePath}"
+                if (!backup.exists()) return ApplyResult("备份文件已丢失：${backup.absolutePath}")
                 PrivilegedFs.restore(ctx, backup.absolutePath, meta.extra.stringOrNull("path").orEmpty())
             }
             "setting" -> {
@@ -495,10 +557,76 @@ object UndoStore {
         }
         // 成功还原后落 applied 标记；重复 apply 会在上面被 applied 检查拦下
         if (failure == null) writeMeta(ctx, meta.copy(applied = true))
-        return failure
+        return ApplyResult(failure)
     }
 
+    /**
+     * 比对当前实际状态与撤销点的前提；不符返回 undo_state_mismatch。
+     *
+     * pkg 类比对「操作后应有的状态」：disable 的撤销点要求包当前仍处于 disabled，
+     * 否则说明撤销点与设备状态已经脱节。file 类用「存在性 + size」做内容比对。
+     */
+    private suspend fun stateMismatch(ctx: ToolContext, meta: Meta): ApplyResult? {
+        val path = meta.extra.stringOrNull("path").orEmpty()
+        return when (meta.kind) {
+            "file_new" -> {
+                if (!PrivilegedFs.exists(ctx, path)) {
+                    mismatch("目标文件已不存在，撤销点前提不成立", "exists", "missing")
+                } else {
+                    sizeMismatch(meta, path)
+                }
+            }
+            "file_backup" -> when (meta.op) {
+                "delete" -> {
+                    if (PrivilegedFs.exists(ctx, path)) {
+                        mismatch("目标路径已重新出现，删除后的状态已被其他操作改变", "absent", "exists")
+                    } else {
+                        null
+                    }
+                }
+                else -> {
+                    if (!PrivilegedFs.exists(ctx, path)) {
+                        mismatch("目标文件已不存在，撤销点前提不成立", "exists", "missing")
+                    } else {
+                        sizeMismatch(meta, path)
+                    }
+                }
+            }
+            "pkg_enabled_state" -> {
+                val pkg = meta.extra.stringOrNull("package").orEmpty()
+                val expected = if (meta.op == "disable") "disabled" else "enabled"
+                val actual = readPkgEnabled(ctx, pkg)
+                when (actual) {
+                    null -> mismatch("无法读取包 $pkg 的当前启用状态", expected, "unknown")
+                    expected -> null
+                    else -> mismatch(
+                        "包 $pkg 当前为 $actual，与撤销点前提（$expected）不符，可能已被其他操作改变",
+                        expected,
+                        actual,
+                    )
+                }
+            }
+            else -> null
+        }
+    }
+
+    private suspend fun sizeMismatch(meta: Meta, path: String): ApplyResult? {
+        val expectedSize = meta.extra["new_size"]?.jsonPrimitive?.content?.toLongOrNull() ?: return null
+        if (expectedSize < 0) return null
+        val actualSize = PrivilegedFs.size(ctx, path)
+        if (actualSize < 0 || actualSize == expectedSize) return null
+        return mismatch(
+            "目标文件内容已变化（当前 $actualSize 字节，撤销点记录 $expectedSize 字节）",
+            "size=$expectedSize",
+            "size=$actualSize",
+        )
+    }
+
+    private fun mismatch(message: String, expected: String, actual: String): ApplyResult =
+        ApplyResult(error = message, code = "undo_state_mismatch", expected = expected, actual = actual)
+
     // ---- 存取 ----
+
 
     private val UNDO_ID_REGEX = Regex("^\\d{8}-\\d{6}-\\d{1,6}$")
 

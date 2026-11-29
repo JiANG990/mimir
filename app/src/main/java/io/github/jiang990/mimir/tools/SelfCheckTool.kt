@@ -367,6 +367,38 @@ object SelfCheckTool : MimirTool {
             if (reason.isNullOrBlank()) "undo apply 对不存在的撤销点签发了批准令牌" else null
         })
 
+        // 端口写法归一化：转发表的键是整数，所以「不是规范十进制」的写法必须在
+        // 校验层就拒掉，否则 "8090" 与 "8089.9" 这类会指向同一端口却删不掉。
+        listOf("8090.0", "+8090", "08090", "0x1F90", "0", "65536", "8090 ").forEach { port ->
+            results.add(assertCase("port_canonical:reject:$port") {
+                val reason = ForwardTool.validate(
+                    buildJsonObject {
+                        put("op", "add")
+                        put("local", port)
+                        put("remote", "127.0.0.1:80")
+                    },
+                )
+                if (reason.isNullOrBlank()) "forward 接受了非规范端口写法 $port" else null
+            })
+        }
+        listOf("8090", "1", "65535").forEach { port ->
+            results.add(assertCase("port_canonical:accept:$port") {
+                val reason = ForwardTool.validate(
+                    buildJsonObject {
+                        put("op", "add")
+                        put("local", port)
+                        put("remote", "127.0.0.1:80")
+                    },
+                )
+                // 接受时 validate 返回 null；这里只关心「合法写法不被误伤」
+                if (reason != null && reason.contains("local")) {
+                    "forward 拒绝了合法端口写法 $port：$reason"
+                } else {
+                    null
+                }
+            })
+        }
+
         val total = results.size
         val failed = results.count { !it.ok }
         val passed = total - failed

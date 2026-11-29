@@ -5,6 +5,7 @@ import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import io.github.jiang990.mimir.privilege.Level
+import io.github.jiang990.mimir.privilege.ShellResult
 import io.github.jiang990.mimir.shell.ShellRunner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -200,8 +201,7 @@ object PkgTool : MimirTool {
             "cmd package install -r ${quote(localPath)}"
         }
         val result = ctx.shell.run(command, timeoutMs)
-        val success = !result.timedOut && result.exitCode == 0 &&
-            !result.stdout.contains("Failure") && !result.stderr.contains("Failure")
+        val success = succeeded(result)
 
         val text = buildJsonObject {
             put("op", "install")
@@ -268,8 +268,7 @@ object PkgTool : MimirTool {
         for (command in commands) {
             executed += command
             val result = ctx.shell.run(command, timeoutMs)
-            val ok = !result.timedOut && result.exitCode == 0 &&
-                !result.stdout.contains("Failure") && !result.stderr.contains("Failure")
+            val ok = succeeded(result)
             outputs += buildJsonObject {
                 put("command", command)
                 put("stdout", result.stdout)
@@ -294,6 +293,17 @@ object PkgTool : MimirTool {
         }.toString()
         return ToolResult(text, isError = failed)
     }
+
+    /**
+     * `pm` / `am` 的成功判定：非零退出、超时、Failure/Error/Exception 都算失败。
+     *
+     * 失败的操作会由 ToolRegistry 丢弃执行前落下的撤销点；如果这里把失败误判成功，
+     * undo list 里就会留下一条与设备实际状态脱节的记录（riderMode 报告的形态）。
+     */
+    private fun succeeded(result: ShellResult): Boolean =
+        !result.timedOut && result.exitCode == 0 &&
+            !result.stdout.contains("Failure") && !result.stderr.contains("Failure") &&
+            !result.stderr.contains("Error") && !result.stderr.contains("Exception")
 
     private fun isValidPackage(value: String): Boolean =
         value.isNotEmpty() && PACKAGE_PATTERN.matches(value)

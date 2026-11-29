@@ -83,8 +83,8 @@ object UndoTool : MimirTool {
             "apply" -> {
                 val id = args.stringOrNull("undo_id")?.trim()
                 if (id.isNullOrBlank()) return@withContext ToolResult.error("apply 需要参数 undo_id")
-                val error = UndoStore.apply(ctx, id)
-                if (error == null) {
+                val result = UndoStore.apply(ctx, id)
+                if (result.ok) {
                     ToolResult.ok(
                         buildJsonObject {
                             put("op", "apply")
@@ -98,7 +98,12 @@ object UndoTool : MimirTool {
                             put("op", "apply")
                             put("undo_id", id)
                             put("applied", false)
-                            put("error", error)
+                            // undo_state_mismatch 是本轮新增的第四态：
+                            // 撤销点前提与设备现状不符时拒绝执行，且不消耗撤销点。
+                            result.code?.let { put("code", it) }
+                            put("error", result.error ?: "撤销失败")
+                            result.expected?.let { put("expected", it) }
+                            result.actual?.let { put("actual", it) }
                         }.toString(),
                     )
                 }

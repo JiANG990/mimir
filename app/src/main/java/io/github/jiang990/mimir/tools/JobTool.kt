@@ -64,7 +64,8 @@ object JobTool : MimirTool {
                 // 也走一遍人审。JobStore 是进程内单例、不依赖 ToolContext，
                 // 因此 validate 阶段可以直接查询；JobStore 不清理已结束任务，
                 // 这里不会误杀「刚好结束」的 id。
-                if (op == "kill" && JobStore.status(id) == null) return "找不到 job：$id"
+                // 格式非法=参数错（invalid_arguments）；格式合法但查不到=语义故障 job_not_found
+                if (op == "kill" && JobStore.status(id) == null) return "job_not_found: 找不到 job：$id"
             }
         }
         return null
@@ -140,7 +141,7 @@ object JobTool : MimirTool {
     private fun status(args: JsonObject): ToolResult {
         val id = args.stringOrNull("job_id")?.trim()
         if (id.isNullOrBlank()) return ToolResult.error("status 需要参数 job_id")
-        val job = JobStore.status(id) ?: return ToolResult.error("找不到 job：$id")
+        val job = JobStore.status(id) ?: return jobNotFound(id, "status")
         return ToolResult.ok(
             buildJsonObject {
                 put("job_id", job.id)
@@ -172,10 +173,21 @@ object JobTool : MimirTool {
         }.toString(),
     )
 
+    /** 资源不存在统一错误码：与 undo_not_found 对齐，status / kill 两处共用。 */
+    private fun jobNotFound(jobId: String, op: String): ToolResult = ToolResult.error(
+        buildJsonObject {
+            put("code", "job_not_found")
+            put("job_id", jobId)
+            put("op", op)
+            put("error", "找不到 job：$jobId")
+            put("note", "该 job_id 不存在或已从进程内注册表移除，请用 op=list 查看当前任务")
+        }.toString(),
+    )
+
     private fun kill(args: JsonObject): ToolResult {
         val id = args.stringOrNull("job_id")?.trim()
         if (id.isNullOrBlank()) return ToolResult.error("kill 需要参数 job_id")
-        val job = JobStore.kill(id) ?: return ToolResult.error("找不到 job：$id")
+        val job = JobStore.kill(id) ?: return jobNotFound(id, "kill")
         if (!job.killed) {
             return ToolResult.ok(
                 buildJsonObject {
