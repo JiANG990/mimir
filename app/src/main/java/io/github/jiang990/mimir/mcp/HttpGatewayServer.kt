@@ -26,8 +26,9 @@ import java.net.Socket
  * 监听用 `java.net.ServerSocket`（与彩虹桥 sfa 的 mcp/McpServer.kt 同一套做法）：
  * 它的 `close()` 会走 `IoBridge.closeAndSignalBlockedThreads`，能真正唤醒阻塞中的
  * `accept()`。裸 `Os.socket` + `Os.close` 唤不醒，会出现「监听表正常、客户端握手超时、
- * 重开报 EADDRINUSE」。HTTP/1.1 只实现 `GET /health` + `POST /mcp`，每连接一个请求、
- * `Connection: close`，不支持 chunked / keep-alive / SSE。
+ * 重开报 EADDRINUSE」。HTTP/1.1 只实现 `GET /health` + `POST /mcp` + `DELETE /mcp`，
+ * 每连接一个请求、`Connection: close`；请求头同时接受 CRLF 与裸 LF，
+ * 请求体支持 `Content-Length` 与 `Transfer-Encoding: chunked`，不支持 keep-alive / SSE。
  *
  * 请求处理顺序与旧实现完全一致（缺一不可）：
  * 1. 白名单：取 TCP peer address（Socket.inetAddress），**绝不读 X-Forwarded-For**；未命中 403 且无响应体；
@@ -74,6 +75,15 @@ class HttpGatewayServer(
         val headers: Map<String, String>,
         val body: String,
     )
+
+    /**
+     * 请求解析结果：解析失败必须回一条 400 JSON，而不是直接关掉 socket。
+     * 以前返回 null 时客户端只看到「Server disconnected without sending a response」。
+     */
+    private sealed class ReadResult {
+        class Ok(val request: HttpRequest) : ReadResult()
+        class Bad(val error: String) : ReadResult()
+    }
 
     private enum class ProbeState { READY, NOT_FOUND, UNREADABLE }
 
@@ -357,6 +367,9 @@ class HttpGatewayServer(
         true
     }.getOrDefault(false)
 
+    /** 被 `DELETE /mcp` 终止的会话 id → 撤销时刻；按会话 TTL 过期回收。 */
+    private val revokedSessions = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     /** 连接处理线程池：核心 0、上限 MAX_CONNECTIONS、空闲 30s 回收。 */
     private val connectionPool = java.util.concurrent.ThreadPoolExecutor(
         0,
@@ -426,16 +439,21 @@ class HttpGatewayServer(
 
             val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()
-            val request = readRequest(input)
-            if (request == null) {
-                respond(output, 400, null)
-                return
+            val request = when (val read = readRequest(input)) {
+                is ReadResult.Bad -> {
+                    LogBus.warn("请求解析失败（回 400）：${read.error}", sourceIp = ip)
+                    respondBadRequest(output, read.error)
+                    return
+                }
+
+                is ReadResult.Ok -> read.request
             }
             LogBus.info("接入 $ip${if (internal) "（内部探活）" else ""}：${request.method} ${request.path}")
             when {
                 request.method == "GET" && request.path == "/health" -> handleHealth(ip, output)
                 request.method == "POST" && request.path == "/mcp" -> handleMcp(ip, request, output)
-                else -> respond(output, 404, null)
+                request.method == "DELETE" && request.path == "/mcp" -> handleDeleteSession(ip, request, output)
+                else -> respondNotFound(output, request.method, request.path)
             }
         } catch (t: Throwable) {
             LogBus.warn("连接处理异常：${errText(t)}")
@@ -444,47 +462,151 @@ class HttpGatewayServer(
         }
     }
 
-    private fun readRequest(input: InputStream): HttpRequest? {
+    /**
+     * 解析请求行 + 请求头 + 请求体。
+     *
+     * - 行分隔同时接受 `\r\n` 与裸 `\n`（某些 CLI 只发 LF；旧实现只认 CRLF，
+     *   会一直读到 header 上限后返回 null 并直接关连接，客户端于是报
+     *   「Server disconnected without sending a response」）；
+     * - 头部的原始字节流一直读到空行结束，body 继续从**同一个** InputStream
+     *   按字节读，不能改用 BufferedReader（它会预读并吞掉 body）；
+     * - `Transfer-Encoding: chunked` 优先于 `Content-Length`（RFC 7230 §3.3.3）；
+     * - 任何非法输入都返回 [ReadResult.Bad]，由调用方回 400 JSON。
+     */
+    private fun readRequest(input: InputStream): ReadResult {
         val headerBytes = ByteArrayOutputStream()
         var tail = 0
+        var terminated = false
         while (headerBytes.size() < MAX_HEADER_BYTES) {
             val b = input.read()
-            if (b == -1) return null
+            if (b == -1) break
             headerBytes.write(b)
             tail = (tail shl 8) or b
-            if (tail == 0x0D0A0D0A) break
+            // CRLFCRLF 与 LF LF 都视为请求头结束（同时覆盖混合换行）
+            if (tail == 0x0D0A0D0A || (tail and 0xFFFF) == 0x0A0A) {
+                terminated = true
+                break
+            }
         }
-        val headerText = headerBytes.toString(Charsets.UTF_8.name())
-        if (!headerText.contains("\r\n\r\n")) return null
+        if (!terminated) {
+            return if (headerBytes.size() >= MAX_HEADER_BYTES) {
+                ReadResult.Bad("请求头超过上限 $MAX_HEADER_BYTES 字节或缺少空行结束标记")
+            } else {
+                ReadResult.Bad("连接在请求头读完前关闭")
+            }
+        }
 
-        val lines = headerText.substringBefore("\r\n\r\n").split("\r\n")
-        val requestLine = lines.firstOrNull()?.split(' ') ?: return null
-        if (requestLine.size < 3) return null
+        val headerText = headerBytes.toString(Charsets.UTF_8.name())
+        val crlfEnd = headerText.indexOf("\r\n\r\n")
+        val lfEnd = headerText.indexOf("\n\n")
+        val headEnd = when {
+            crlfEnd >= 0 && (lfEnd < 0 || crlfEnd <= lfEnd) -> crlfEnd
+            lfEnd >= 0 -> lfEnd
+            else -> return ReadResult.Bad("请求头缺少空行结束标记")
+        }
+        val lines = headerText.substring(0, headEnd).split(Regex("\r?\n"))
+        val requestLineText = lines.firstOrNull { it.isNotBlank() }
+            ?: return ReadResult.Bad("请求行缺失")
+        val requestLine = requestLineText.trim().split(Regex("\\s+"))
+        if (requestLine.size < 2) return ReadResult.Bad("请求行无法解析：$requestLineText")
+
         val method = requestLine[0].uppercase()
-        val path = requestLine[1].substringBefore('?')
+        // 尾斜杠等价：`/mcp/` 与 `/mcp` 视为同一路径（只去掉末尾多余的 '/'）
+        val rawPath = requestLine[1].substringBefore('?')
+        val path = if (rawPath.length > 1) rawPath.trimEnd('/').ifEmpty { "/" } else rawPath
 
         val headers = LinkedHashMap<String, String>()
-        for (line in lines.drop(1)) {
+        for (line in lines.dropWhile { it.isBlank() }.drop(1)) {
+            if (line.isBlank()) continue
             val idx = line.indexOf(':')
             if (idx <= 0) continue
             headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
         }
 
-        val length = headers["content-length"]?.toIntOrNull() ?: 0
-        if (length < 0 || length > MAX_BODY_BYTES) return null
-        val body = if (length > 0) {
-            val buffer = ByteArray(length)
+        // chunked 优先于 Content-Length：两者同时出现时按 RFC 忽略 Content-Length
+        val transferEncoding = headers["transfer-encoding"]?.lowercase()
+        val chunked = transferEncoding?.split(',')?.any { it.trim() == "chunked" } == true
+        val body: String = if (chunked) {
+            try {
+                String(readChunkedBody(input), Charsets.UTF_8)
+            } catch (e: IllegalArgumentException) {
+                return ReadResult.Bad(e.message ?: "chunked 请求体解析失败")
+            }
+        } else {
+            val rawLength = headers["content-length"]
+            val length = rawLength?.toLongOrNull()
+            if (rawLength != null && length == null) return ReadResult.Bad("Content-Length 非法：$rawLength")
+            val len = length ?: 0L
+            if (len < 0 || len > MAX_BODY_BYTES) return ReadResult.Bad("Content-Length 超出范围：$len")
+            if (len > 0L) {
+                val buffer = ByteArray(len.toInt())
+                var read = 0
+                while (read < buffer.size) {
+                    val n = input.read(buffer, read, buffer.size - read)
+                    if (n <= 0) return ReadResult.Bad("请求体不足：声明 $len 字节，实际只读到 $read 字节")
+                    read += n
+                }
+                String(buffer, Charsets.UTF_8)
+            } else {
+                ""
+            }
+        }
+        return ReadResult.Ok(HttpRequest(method, path, headers, body))
+    }
+
+    /**
+     * 按 RFC 7230 §4.1 解 chunked 请求体：反复读 `sizeCRLF data CRLF`，
+     * 直到 `0` 号 chunk，再把后面的 trailer 读到空行。
+     *
+     * 边界：chunk 大小行限长 [MAX_CHUNK_LINE_BYTES]；非法十六进制、负数、
+     * 累计超过 [MAX_BODY_BYTES] 一律抛 IllegalArgumentException（上层回 400），
+     * 不会读到 OOM；chunk 数据不足或结尾换行缺失同样按非法请求处理。
+     */
+    private fun readChunkedBody(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readChunkLine(input)
+                ?: throw IllegalArgumentException("chunked 请求体在 chunk 大小行处提前结束")
+            val sizeText = sizeLine.substringBefore(';').trim()
+            val size = sizeText.toLongOrNull(16)
+                ?: throw IllegalArgumentException("chunked chunk 大小非法：$sizeText")
+            if (size < 0L) throw IllegalArgumentException("chunked chunk 大小为负")
+            if (size == 0L) {
+                // trailer 段：允许 0..n 个 trailer 头，读到空行为止；客户端早关则容忍
+                while (true) {
+                    val trailer = readChunkLine(input) ?: break
+                    if (trailer.isBlank()) break
+                }
+                return out.toByteArray()
+            }
+            if (out.size().toLong() + size > MAX_BODY_BYTES) {
+                throw IllegalArgumentException("chunked 请求体超过上限 $MAX_BODY_BYTES 字节")
+            }
+            val buffer = ByteArray(size.toInt())
             var read = 0
-            while (read < length) {
-                val n = input.read(buffer, read, length - read)
-                if (n <= 0) return null
+            while (read < buffer.size) {
+                val n = input.read(buffer, read, buffer.size - read)
+                if (n <= 0) throw IllegalArgumentException("chunked chunk 数据不足：缺少 ${buffer.size - read} 字节")
                 read += n
             }
-            String(buffer, Charsets.UTF_8)
-        } else {
-            ""
+            out.write(buffer)
+            // chunk 数据后面必须紧跟 CRLF（读取时兼容裸 LF）
+            val lineEnd = readChunkLine(input)
+                ?: throw IllegalArgumentException("chunked chunk 结尾缺少换行")
+            if (lineEnd.isNotEmpty()) throw IllegalArgumentException("chunked chunk 结尾格式非法：$lineEnd")
         }
-        return HttpRequest(method, path, headers, body)
+    }
+
+    /** 读一行（到 `\n` 为止），去掉行尾 `\r`；超过 [MAX_CHUNK_LINE_BYTES] 返回 null。 */
+    private fun readChunkLine(input: InputStream): String? {
+        val line = ByteArrayOutputStream()
+        while (line.size() <= MAX_CHUNK_LINE_BYTES) {
+            val b = input.read()
+            if (b == -1) return null
+            if (b == '\n'.code) return String(line.toByteArray(), Charsets.ISO_8859_1).trimEnd('\r')
+            line.write(b)
+        }
+        return null
     }
 
     private fun handleHealth(ip: String, output: OutputStream) {
@@ -573,6 +695,14 @@ class HttpGatewayServer(
         }
         rateLimiter.clearFailures(ip)
 
+        // 客户端已用 DELETE /mcp 终止的会话：与「会话缺失/失效」同样处理，避免复活
+        val requestSessionId = request.headers["mcp-session-id"]?.trim()
+        if (requestSessionId != null && isRevokedSession(requestSessionId)) {
+            val terminatedBody = """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session terminated by client (DELETE /mcp)"}}"""
+            respond(output, 200, terminatedBody)
+            return
+        }
+
         val result = try {
             runBlocking { mcp.handle(request.body, request.headers["mcp-session-id"], ip) }
         } catch (t: Throwable) {
@@ -597,6 +727,101 @@ class HttpGatewayServer(
         } else {
             respond(output, result.status, null, extra)
         }
+    }
+
+    /**
+     * `DELETE /mcp`：按 MCP 2025-06-18 终止指定会话。
+     *
+     * [SessionStore] 目前只暴露 create/touch/count/clear，没有「删单个 id」的入口；
+     * 本类不改其他文件，所以用进程内的撤销表 [revokedSessions] 记录被终止的 id，
+     * 后续带同一 `Mcp-Session-Id` 的请求会像失效会话一样被拒绝。
+     * 撤销项按会话 TTL（30 分钟）过期回收，避免无限增长。
+     */
+    private fun handleDeleteSession(ip: String, request: HttpRequest, output: OutputStream) {
+        if (!whitelistProvider().allows(ip)) {
+            LogBus.add(
+                LogEntry(
+                    level = LogLevel.WARN,
+                    sourceIp = ip,
+                    summary = "DELETE /mcp 来源不在白名单内，返回 403（无 body）",
+                )
+            )
+            respond(output, 403, null)
+            return
+        }
+        val provided = request.headers["authorization"]?.let { bearerToken(it) }
+        if (!TokenStore.constantTimeEquals(tokenStore.current(), provided)) {
+            respond(output, 401, null, listOf("WWW-Authenticate" to "Bearer"))
+            return
+        }
+        val sessionId = request.headers["mcp-session-id"]?.trim()
+        if (sessionId.isNullOrEmpty() || !sessions.touch(sessionId)) {
+            respond(
+                output = output,
+                status = 404,
+                body = """{"code":"session_not_found","error":${jsonQuote("会话不存在或已过期：${sessionId ?: "缺少 Mcp-Session-Id"}")}}""",
+                contentType = JSON_UTF8,
+            )
+            return
+        }
+        revokeSession(sessionId)
+        GatewayState.sessionCount.value = sessions.count()
+        LogBus.info("客户端终止会话 ${sessionId.take(8)}…（DELETE /mcp）", sourceIp = ip)
+        respond(
+            output = output,
+            status = 200,
+            body = """{"ok":true,"session":${jsonQuote(sessionId)}}""",
+            contentType = JSON_UTF8,
+        )
+    }
+
+    /** 请求行/请求头/请求体格式非法：必须回 400 + JSON body，不能静默关连接。 */
+    private fun respondBadRequest(output: OutputStream, message: String) {
+        respond(
+            output = output,
+            status = 400,
+            body = """{"code":"bad_request","error":${jsonQuote(message)}}""",
+            contentType = JSON_UTF8,
+        )
+    }
+
+    /** 未知路径：同样要有非空 JSON body，空 body + application/json 会被客户端当成断连。 */
+    private fun respondNotFound(output: OutputStream, method: String, path: String) {
+        respond(
+            output = output,
+            status = 404,
+            body = """{"code":"not_found","error":${jsonQuote("未知接口：$method $path")}}""",
+            contentType = JSON_UTF8,
+        )
+    }
+
+    private fun revokeSession(sessionId: String) {
+        val now = System.currentTimeMillis()
+        revokedSessions.entries.removeIf { now - it.value > SESSION_TTL_MS }
+        revokedSessions[sessionId] = now
+    }
+
+    private fun isRevokedSession(sessionId: String): Boolean {
+        val revokedAt = revokedSessions[sessionId] ?: return false
+        return System.currentTimeMillis() - revokedAt <= SESSION_TTL_MS
+    }
+
+    /** 最小的 JSON 字符串转义：错误信息里可能带引号、换行或控制字符。 */
+    private fun jsonQuote(text: String): String {
+        val sb = StringBuilder(text.length + 2)
+        sb.append('"')
+        for (ch in text) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch < ' ') sb.append("\\u%04x".format(ch.code)) else sb.append(ch)
+            }
+        }
+        sb.append('"')
+        return sb.toString()
     }
 
     private fun respond(
@@ -779,6 +1004,14 @@ class HttpGatewayServer(
 
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+
+        /** chunked 的 chunk 大小行/trailer 行长度上限，防止恶意超长行。 */
+        private const val MAX_CHUNK_LINE_BYTES = 8 * 1024
+
+        /** 会话撤销记录的存活时间，与会话表默认 TTL 一致。 */
+        private const val SESSION_TTL_MS = 30 * 60_000L
+
+        private const val JSON_UTF8 = "application/json; charset=utf-8"
 
         /** 看门狗两次心跳之间超出这个静默量，判定进程被系统挂起过。 */
         private const val FREEZE_GAP_MS = 10_000L
