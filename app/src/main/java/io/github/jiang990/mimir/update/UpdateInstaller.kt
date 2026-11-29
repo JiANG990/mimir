@@ -5,12 +5,28 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
 import io.github.jiang990.mimir.MimirApp
+import io.github.jiang990.mimir.privilege.BackendManager
+import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.privilege.Level
+import io.github.jiang990.mimir.shell.ShellRunner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+
+/** 静默安装的结果：已装、需要用户介入（回落到系统安装器）、或失败。 */
+sealed class InstallOutcome {
+    /** 特权通道执行 pm install 成功 */
+    data object InstalledSilently : InstallOutcome()
+
+    /** 当前没有可用的特权后端，或后端不支持 shell；调用方应回落到 [UpdateInstaller.install] */
+    data object NeedsUser : InstallOutcome()
+
+    /** 复制安装包或 pm install 失败；[reason] 已截断，可直接展示 */
+    data class Failed(val reason: String) : InstallOutcome()
+}
 
 /**
  * 下载 APK 并拉起系统安装器。
@@ -103,6 +119,60 @@ object UpdateInstaller {
             if (part.exists()) part.delete()
         }
     }
+
+    /**
+     * 尝试用当前特权后端（Root / Shizuku）静默安装。
+     *
+     * 流程：APK 复制到 `/data/local/tmp/mimir-update.apk` → `pm install -r -d` → 清理临时文件。
+     * 安装成功后系统会杀掉并重启本应用，这里不主动退出进程。
+     */
+    suspend fun silentInstall(context: Context, file: File): InstallOutcome = withContext(Dispatchers.IO) {
+        if (!file.isFile || file.length() <= 0L) {
+            return@withContext InstallOutcome.Failed("安装包不存在或为空")
+        }
+        val manager = BackendManager.get(context)
+        val backend = manager.current.value
+        if (backend == null || backend.level == Level.RESTRICTED || Cap.SHELL !in backend.capabilities()) {
+            return@withContext InstallOutcome.NeedsUser
+        }
+        val shell = ShellRunner { manager.current.value }
+        val remote = "/data/local/tmp/mimir-update.apk"
+
+        try {
+            val copy = shell.run(
+                "cp ${quote(file.absolutePath)} '$remote' && chmod 644 '$remote'",
+                30_000,
+            )
+            if (copy.timedOut || copy.busy || copy.exitCode != 0) {
+                return@withContext InstallOutcome.Failed("复制安装包失败：${summarize(copy.stderr, copy.stdout, copy.exitCode)}")
+            }
+
+            val result = shell.run("pm install -r -d '$remote'", 120_000)
+            val output = (result.stdout + "\n" + result.stderr).trim()
+            val success = !result.timedOut &&
+                !result.busy &&
+                result.exitCode == 0 &&
+                (output.contains("Success") || !output.contains("Failure", ignoreCase = true))
+            if (!success) {
+                return@withContext InstallOutcome.Failed("静默安装失败：${summarize(result.stderr, result.stdout, result.exitCode)}")
+            }
+            InstallOutcome.InstalledSilently
+        } finally {
+            // 无论安装成败都清掉临时 APK，避免在 /data/local/tmp 留下安装包；
+            // 清理失败不能覆盖安装结果，也不能让协程取消失败
+            runCatching { shell.run("rm -f '$remote'", 10_000) }
+        }
+    }
+
+    /** 失败原因截断：优先 stderr，其次 stdout，都没有时退回 exit_code。 */
+    private fun summarize(stderr: String, stdout: String, exitCode: Int): String {
+        val text = stderr.trim().ifBlank { stdout.trim() }
+        if (text.isBlank()) return "exit_code=$exitCode"
+        val compact = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+        return compact.take(200)
+    }
+
+    private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     /**
      * 用 FileProvider 把 [apk] 交给系统安装器。

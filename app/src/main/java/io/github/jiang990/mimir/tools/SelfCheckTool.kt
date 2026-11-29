@@ -326,36 +326,70 @@ object SelfCheckTool : MimirTool {
         // 「状态必须查存在性」在多处一起断言，任何一处退化都会在这里报出来。
         // 枚举驱动：凡是声明了 path 参数的写类工具都必须被下面这组探针覆盖。
         // 以前是点名式断言，新工具加进来不会被检查，于是「修一个漏一个」反复发生。
-        results.add(assertCase("path_policy:coverage") {
-            val declared = tools
-                .filter { !it.readOnly }
-                .filter { tool -> (tool.inputSchema()["properties"] as? JsonObject)?.containsKey("path") == true }
-                .map { it.name }
-                .toSet()
-            val covered = setOf("file", "download")
-            val missing = declared - covered
-            if (missing.isEmpty()) null else "以下写类工具声明了 path 但未纳入受保护路径断言：${missing.sorted()}"
-        })
+        val writeEntries = PathGuard.writeEntries()
+        val probePaths = listOf("/data/adb/x", "/system/x", "/proc/x", "/")
+        val writeTools = writeEntries.entries.flatMap { (toolName, ops) ->
+            ops.map { op -> toolName to op }
+        }
+        val declaredWriteTools = tools
+            .filter { !it.readOnly }
+            .filter { tool -> (tool.inputSchema()["properties"] as? JsonObject)?.containsKey("path") == true }
+            .map { it.name }
+            .toSet()
 
-        listOf("/data/adb/x", "/system/x", "/proc/x", "/").forEach { probe ->
-            results.add(assertCase("path_policy:file:write:$probe") {
-                val reason = FileTool.validate(
-                    buildJsonObject {
-                        put("op", "write")
-                        put("path", probe)
-                        put("data_b64", "aGk=")
-                    },
+        // 覆盖清单本身也是断言：PathGuard 登记了哪些写入入口、乘几个探针路径，
+        // 都要能在结果里直接读出来，而不是「大概测过了」。
+        val coverageOwners = writeEntries.entries.joinToString(",") { (toolName, ops) ->
+            ops.joinToString(",") { op -> if (op == "*") toolName else "$toolName.$op" }
+        }
+        val coverageDetail = "覆盖 ${writeTools.size} 个写入入口（$coverageOwners）" +
+            " × ${probePaths.size} 个路径 = ${writeTools.size * probePaths.size} 条断言"
+        val missingFromGuard = declaredWriteTools - writeEntries.keys
+        results.add(
+            if (missingFromGuard.isEmpty()) {
+                CheckResult("path_policy:coverage", true, coverageDetail)
+            } else {
+                CheckResult(
+                    "path_policy:coverage",
+                    false,
+                    "以下写类工具声明了 path 但未纳入 PathGuard 的写入入口表：" +
+                        "${missingFromGuard.sorted()}；$coverageDetail",
                 )
-                if (reason.isNullOrBlank()) "file write 未拦截受保护路径 $probe" else null
-            })
-            results.add(assertCase("path_policy:download:$probe") {
-                val reason = DownloadTool.validate(
-                    buildJsonObject {
-                        put("url", "https://example.com/x.bin")
-                        put("path", probe)
-                    },
-                )
-                if (reason.isNullOrBlank()) "download 的 path 未拦截受保护路径 $probe" else null
+            },
+        )
+
+        probePaths.forEach { probe ->
+            writeTools.forEach { (toolName, op) ->
+                results.add(assertCase("path_policy:$toolName:$op:$probe") {
+                    val tool = tools.firstOrNull { it.name == toolName }
+                        ?: return@assertCase "目录中没有工具 $toolName（PathGuard 登记了 $toolName.$op）"
+                    val probeArgs = buildPathProbeArgs(tool, op, probe)
+                        ?: return@assertCase null
+                    val reason = tool.validate(probeArgs)
+                    when {
+                        reason.isNullOrBlank() ->
+                            "工具 $toolName（op=$op）未在 validate() 拦截受保护路径 $probe"
+                        !reason.startsWith("protected_path") ->
+                            "工具 $toolName（op=$op）对 $probe 返回了非 protected_path 错误：$reason"
+                        else -> null
+                    }
+                })
+            }
+        }
+
+        // 反向断言：可写例外路径不能被误拦，否则保护策略会变成「什么都干不了」。
+        writeTools.forEach { (toolName, op) ->
+            results.add(assertCase("path_policy:allow_public:$toolName:$op") {
+                val tool = tools.firstOrNull { it.name == toolName }
+                    ?: return@assertCase "目录中没有工具 $toolName（PathGuard 登记了 $toolName.$op）"
+                val probeArgs = buildPathProbeArgs(tool, op, "/data/local/tmp/ok.txt")
+                    ?: return@assertCase null
+                val reason = tool.validate(probeArgs)
+                if (reason != null) {
+                    "工具 $toolName（op=$op）误拦了可写例外路径 /data/local/tmp/ok.txt：$reason"
+                } else {
+                    null
+                }
             })
         }
 
@@ -538,6 +572,22 @@ object SelfCheckTool : MimirTool {
      * 工具目录没有进程级单例（[ToolRegistry] 由 GatewayService 构造并持有），
      * 这里用公开构造函数重建一份，只读取公开的 `catalog`，不改变任何东西。
      */
+    /**
+     * 给路径断言构造最小合法参数。
+     *
+     * 不传 force：断言要验证的正是「不带 force 时会被保护判定拦下」。
+     * file 的 write 需要 data_b64，download 需要 url；其余参数按需补齐。
+     */
+    private fun buildPathProbeArgs(tool: MimirTool, op: String, path: String): JsonObject? {
+        val properties = tool.inputSchema()["properties"] as? JsonObject ?: return null
+        return buildJsonObject {
+            if ("op" in properties) put("op", op)
+            put("path", path)
+            if ("url" in properties) put("url", "https://example.com/x.bin")
+            if ("data_b64" in properties && op != "delete") put("data_b64", "aGk=")
+        }
+    }
+
     private fun loadCatalog(ctx: ToolContext): Pair<List<MimirTool>, String> = try {
         val registry = ToolRegistry(
             ctx.appContext,

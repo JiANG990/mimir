@@ -49,6 +49,7 @@ import io.github.jiang990.mimir.privilege.ShizukuState
 import io.github.jiang990.mimir.service.GatewayService
 import io.github.jiang990.mimir.security.IpWhitelist
 import io.github.jiang990.mimir.state.GatewayState
+import io.github.jiang990.mimir.update.InstallOutcome
 import io.github.jiang990.mimir.update.UpdateCheckException
 import io.github.jiang990.mimir.update.UpdateChecker
 import io.github.jiang990.mimir.update.UpdateFailure
@@ -88,6 +89,44 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
 
     // 更新检查状态机：Idle → Checking → Available/NoUpdate/Failed；Available → Downloading → Downloaded → (install)
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    var silentError by remember { mutableStateOf<String?>(null) }
+
+    /** 回落到系统安装器；失败时进入「需要允许未知来源」状态。 */
+    fun launchSystemInstaller(info: UpdateInfo, file: File) {
+        val ok = UpdateInstaller.install(context, file)
+        updateState = if (ok) {
+            UpdateUiState.Downloaded(info, file)
+        } else {
+            UpdateUiState.InstallBlocked(info, file)
+        }
+    }
+
+    /** 已下载后的安装策略：优先特权静默安装，不可用时回落系统安装器。 */
+    suspend fun applyDownloaded(info: UpdateInfo, file: File) {
+        if (!settings.silentInstall) {
+            silentError = null
+            launchSystemInstaller(info, file)
+            return
+        }
+        when (val outcome = UpdateInstaller.silentInstall(context, file)) {
+            is InstallOutcome.InstalledSilently -> {
+                silentError = null
+                Toast.makeText(context, "已静默安装，应用即将重启", Toast.LENGTH_LONG).show()
+                updateState = UpdateUiState.Idle
+            }
+
+            is InstallOutcome.NeedsUser -> {
+                silentError = null
+                launchSystemInstaller(info, file)
+            }
+
+            is InstallOutcome.Failed -> {
+                // 静默安装失败时保留已下载文件与「立即安装」按钮，用户可回落系统安装器
+                silentError = "静默安装失败：${outcome.reason}"
+                updateState = UpdateUiState.Downloaded(info, file)
+            }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -267,7 +306,22 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
         // ---- 检查更新 / OTA ----
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("检查更新", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("检查更新", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("自动更新", style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = settings.autoUpdate,
+                            onCheckedChange = { enabled ->
+                                scope.launch { app.settings.setAutoUpdate(enabled) }
+                            },
+                        )
+                    }
+                }
                 HorizontalDivider()
                 Text(
                     text = "当前版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）",
@@ -279,13 +333,37 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                         Button(onClick = {
                             updateState = UpdateUiState.Checking
                             scope.launch {
-                                updateState = try {
-                                    val info = UpdateChecker.check(BuildConfig.VERSION_CODE)
-                                    if (info == null) UpdateUiState.NoUpdate else UpdateUiState.Available(info)
+                                val info = try {
+                                    UpdateChecker.check(BuildConfig.VERSION_CODE)
                                 } catch (t: Throwable) {
                                     // 只暴露可枚举原因，不把含 host/IP 的底层异常原样展示给用户
-                                    val failure = (t as? UpdateCheckException)?.failure ?: UpdateFailure.UNKNOWN
-                                    UpdateUiState.Failed(failure)
+                                    updateState = UpdateUiState.Failed(
+                                        (t as? UpdateCheckException)?.failure ?: UpdateFailure.UNKNOWN,
+                                    )
+                                    return@launch
+                                }
+                                if (info == null) {
+                                    updateState = UpdateUiState.NoUpdate
+                                    return@launch
+                                }
+                                if (!settings.autoUpdate) {
+                                    updateState = UpdateUiState.Available(info)
+                                    return@launch
+                                }
+                                // 自动更新：下载完成后直接尝试静默安装，不等用户再点
+                                silentError = null
+                                updateState = UpdateUiState.Downloading(info, 0f)
+                                try {
+                                    val file = UpdateInstaller.download(info) { progress ->
+                                        updateState = UpdateUiState.Downloading(
+                                            info,
+                                            progress.coerceIn(0f, 1f),
+                                        )
+                                    }
+                                    updateState = UpdateUiState.Downloaded(info, file)
+                                    applyDownloaded(info, file)
+                                } catch (t: Throwable) {
+                                    updateState = UpdateUiState.Failed(UpdateFailure.DOWNLOAD)
                                 }
                             }
                         }) { Text("检查更新") }
@@ -344,13 +422,15 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
 
                     is UpdateUiState.Downloaded -> {
                         Text("已下载完成，可以安装", style = MaterialTheme.typography.bodyMedium)
+                        silentError?.let { message ->
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                         Button(onClick = {
-                            val ok = UpdateInstaller.install(context, state.file)
-                            updateState = if (ok) {
-                                UpdateUiState.Downloaded(state.info, state.file)
-                            } else {
-                                UpdateUiState.InstallBlocked(state.info, state.file)
-                            }
+                            scope.launch { applyDownloaded(state.info, state.file) }
                         }) { Text("立即安装") }
                     }
 
@@ -365,12 +445,7 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                                 Text("去允许")
                             }
                             Button(onClick = {
-                                val ok = UpdateInstaller.install(context, state.file)
-                                updateState = if (ok) {
-                                    UpdateUiState.Downloaded(state.info, state.file)
-                                } else {
-                                    UpdateUiState.InstallBlocked(state.info, state.file)
-                                }
+                                scope.launch { applyDownloaded(state.info, state.file) }
                             }) { Text("重试安装") }
                         }
                     }

@@ -80,6 +80,8 @@ class ToolRegistry(
         NetTool,
         WaitTool,
         McpAppsTool,
+        // 应用自更新
+        UpdateTool,
     )
 
     /** 见类注释；M1 默认 false。 */

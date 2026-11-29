@@ -37,4 +37,12 @@ internal object PathGuard {
         val force = args.booleanOrNull("force") == true
         return PathPolicy.checkWritable(path, force, verb)
     }
+
+    /**
+     * 写入入口表的只读副本，供自检枚举。
+     *
+     * 复制一份而不是直接暴露 [WRITE_OPS]：自检只应该读，不能改到网关的判定策略；
+     * 迭代顺序保留声明顺序，审计清单里因此稳定输出 file.write,file.delete,download。
+     */
+    internal fun writeEntries(): Map<String, Set<String>> = WRITE_OPS.mapValues { it.value.toSet() }
 }

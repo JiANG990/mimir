@@ -59,6 +59,7 @@ object ApprovalPolicy {
             "undo" -> if (op == "apply") "还原一次破坏性操作（会写设备状态）" else null
             "clipboard_set" -> "覆盖剪贴板内容"
             "download" -> null
+            "update" -> if (op == "install") "安装更新并重启应用（可能覆盖当前版本）" else null
             "screen" -> null
             "forward" -> if (op == "list" || op == null) null else {
                 val local = args.stringOrNull("local").orEmpty()

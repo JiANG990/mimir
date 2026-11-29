@@ -46,6 +46,10 @@ data class GatewaySettings(
     val lastRunning: Boolean = false,
     /** 特权后端模式（自动 / 强制 Root / 强制 Shizuku） */
     val backendMode: BackendMode = BackendMode.AUTO,
+    /** 检查到新版本后自动下载并安装（默认开） */
+    val autoUpdate: Boolean = true,
+    /** 优先走特权通道静默安装；不可用时由 UI 回落到系统安装器（默认开） */
+    val silentInstall: Boolean = true,
 )
 
 class SettingsStore(context: Context) {
@@ -84,6 +88,12 @@ class SettingsStore(context: Context) {
     suspend fun setBackendMode(mode: BackendMode) =
         dataStore.edit { it[KEY_BACKEND_MODE] = mode.name }
 
+    suspend fun setAutoUpdate(value: Boolean) =
+        dataStore.edit { it[KEY_AUTO_UPDATE] = value }
+
+    suspend fun setSilentInstall(value: Boolean) =
+        dataStore.edit { it[KEY_SILENT_INSTALL] = value }
+
     private fun Preferences.toSettings(): GatewaySettings {
         val packages = this[KEY_PACKAGES]
             ?.mapNotNull { name -> runCatching { ToolPackage.valueOf(name) }.getOrNull() }
@@ -100,6 +110,8 @@ class SettingsStore(context: Context) {
             backendMode = this[KEY_BACKEND_MODE]
                 ?.let { name -> runCatching { BackendMode.valueOf(name) }.getOrNull() }
                 ?: BackendMode.AUTO,
+            autoUpdate = this[KEY_AUTO_UPDATE] ?: true,
+            silentInstall = this[KEY_SILENT_INSTALL] ?: true,
         )
     }
 
@@ -111,5 +123,7 @@ class SettingsStore(context: Context) {
         val KEY_PACKAGES = stringSetPreferencesKey("enabled_packages")
         val KEY_LAST_RUNNING = booleanPreferencesKey("last_running")
         val KEY_BACKEND_MODE = stringPreferencesKey("backend_mode")
+        val KEY_AUTO_UPDATE = booleanPreferencesKey("auto_update")
+        val KEY_SILENT_INSTALL = booleanPreferencesKey("silent_install")
     }
 }

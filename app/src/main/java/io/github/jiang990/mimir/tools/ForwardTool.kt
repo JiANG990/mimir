@@ -96,11 +96,18 @@ object ForwardTool : MimirTool {
             }
 
             "remove" -> {
-                when (val localArg = readPortArg(args, "local")) {
+                val port = when (val localArg = readPortArg(args, "local")) {
                     is PortArg.Missing -> return "op=remove 需要参数 local"
                     is PortArg.WrongType -> return wrongTypeMessage("local", localArg)
                     is PortArg.Invalid -> return "local 端口非法：${localArg.raw}（应为十进制整数 1..65535，不接受前导零、正号或小数点）"
-                    is PortArg.Ok -> Unit
+                    is PortArg.Ok -> localArg.port
+                }
+                // 转发表在进程内 [forwards]：端口不在表里就没什么可删的。
+                // 必须在 validate() 里拦（签发批准令牌之前），否则审阅者会收到一张
+                // 「删除一个不存在的转发」的申请，批准后才由 call() 报失败。
+                if (!forwards.containsKey(port)) {
+                    return "forward_not_found: 没有端口 $port 的转发记录" +
+                        "（只清理本进程建立的转发；系统监听端口不归本工具管）"
                 }
             }
         }
