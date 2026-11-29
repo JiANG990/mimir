@@ -77,6 +77,7 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
     // 指标历史：按自然小时聚合、持久化到 filesDir/metrics-hourly.json（最多 24 个桶）。
     val hourlyMetrics = rememberHourlyMetrics()
 
+    val settings by app.settings.settings.collectAsState(initial = GatewaySettings())
 
     // 更新检查状态机：Idle → Checking → Available/NoUpdate/Failed；Available → Downloading → Downloaded → (install)
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
@@ -462,14 +463,6 @@ private fun openManualDownload(context: android.content.Context) {
 /** release notes 只取前几行非空内容，避免把整段更新日志塞进状态页。 */
 private fun shortNotes(notes: String): String =
     notes.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.take(3).joinToString("\n").take(300)
-
-/** Root 实时可用性文案。 */
-
-/** Shizuku 实时可用性文案。 */
-
-@Composable
-
-@Composable
 
 @Composable
 private fun MetricRow(label: String, value: String, valueColor: Color? = null) {
