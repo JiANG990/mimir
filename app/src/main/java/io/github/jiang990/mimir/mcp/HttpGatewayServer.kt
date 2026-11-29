@@ -531,15 +531,26 @@ class HttpGatewayServer(
             return
         }
 
+        recordAttempt(ip, now)
         if (!rateLimiter.tryAcquire(ip, now)) {
+            // 滑动窗口内计数：距最早一次请求过期还有多久，就是客户端最快可重试的时间
+            val retryAfterMs = retryAfterMsFor(ip, now)
+            val retryAfterSec = ((retryAfterMs + 999) / 1000).coerceAtLeast(1L)
+            val body = """{"code":"rate_limited","error":"请求过于频繁，已触发限速（60 req/min）","retry_after_ms":$retryAfterMs,"limit":"60 req/min"}"""
             LogBus.add(
                 LogEntry(
                     level = LogLevel.WARN,
                     sourceIp = ip,
-                    summary = "触发限速（60 req/min），返回 429",
+                    summary = "触发限速（60 req/min），返回 429，Retry-After=${retryAfterSec}s",
                 )
             )
-            respond(output, 429, null)
+            respond(
+                output = output,
+                status = 429,
+                body = body,
+                headers = listOf("Retry-After" to retryAfterSec.toString()),
+                contentType = "application/json; charset=utf-8",
+            )
             return
         }
 
@@ -589,16 +600,43 @@ class HttpGatewayServer(
         }
     }
 
+    /**
+     * 限速窗口内每次请求的时间戳（仅用于算 Retry-After）。
+     * 与 [io.github.jiang990.mimir.security.RateLimiter] 默认的 60 req/60s 滑动窗口保持一致；
+     * RateLimiter 没有暴露「最早一次请求何时过期」，这里镜像一份窗口时间，避免改安全层接口。
+     */
+    private val attemptTimes = HashMap<String, ArrayDeque<Long>>()
+
+    private fun recordAttempt(ip: String, now: Long) {
+        synchronized(attemptTimes) {
+            val hits = attemptTimes.getOrPut(ip) { ArrayDeque() }
+            while (hits.isNotEmpty() && now - hits.first() >= RATE_WINDOW_MS) hits.removeFirst()
+            hits.addLast(now)
+            if (attemptTimes.size > MAX_ATTEMPT_TRACKING_IPS) {
+                attemptTimes.entries.removeAll { (_, queue) ->
+                    queue.isEmpty() || now - queue.last() >= RATE_WINDOW_MS
+                }
+            }
+        }
+    }
+
+    /** @return 距离窗口内最早一次请求过期还有多少毫秒（1..窗口长度），无记录时按整个窗口算 */
+    private fun retryAfterMsFor(ip: String, now: Long): Long = synchronized(attemptTimes) {
+        val oldest = attemptTimes[ip]?.firstOrNull() ?: return RATE_WINDOW_MS
+        (oldest + RATE_WINDOW_MS - now).coerceIn(1L, RATE_WINDOW_MS)
+    }
+
     private fun respond(
         output: OutputStream,
         status: Int,
         body: String?,
         headers: List<Pair<String, String>> = emptyList(),
+        contentType: String = "application/json",
     ) {
         val payload = body?.toByteArray(Charsets.UTF_8)
         val head = buildString {
             append("HTTP/1.1 $status ${reasonPhrase(status)}\r\n")
-            append("Content-Type: application/json\r\n")
+            append("Content-Type: $contentType\r\n")
             append("Content-Length: ${payload?.size ?: 0}\r\n")
             append("Connection: close\r\n")
             headers.forEach { (name, value) -> append("$name: $value\r\n") }
