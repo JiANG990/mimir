@@ -131,7 +131,7 @@ object UpdateInstaller {
         // 因此必须确认「这个包是本应用官方签名的」，而不是只看文件存在。
         val artifact = UpdateArtifact.infoFor(context, file)
         if (!artifact.signerMatchesInstalled) {
-            return InstallOutcome.Failed(
+            return@withContext InstallOutcome.Failed(
                 "安装包签名与本机当前版本不一致，已拒绝安装（签名 ${artifact.signerSha256.take(16)}）",
             )
         }
