@@ -188,6 +188,40 @@ fun PermissionCenter(onBack: () -> Unit) {
                 }
             }
 
+            // 厂商电量策略不走 AOSP 白名单：即使已加入 doze whitelist，ColorOS 的
+            // com.oplus.battery 仍会以「高耗电 + 不在最近任务」为由杀掉进程，
+            // 届时网关静默失联且没有 crash 日志。这里给可操作的入口与判据。
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("后台保活（ColorOS / MIUI 等）", style = MaterialTheme.typography.titleMedium)
+                    HorizontalDivider()
+                    Text(
+                        text = "系统自带的「高耗电清理」不看电池优化白名单。若网关偶尔失联、" +
+                            "diagnose 里 run_history.previous_run_ended_cleanly=false，就是被厂商策略杀了。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "① 应用详情 → 耗电管理：允许后台运行、允许自启动\n" +
+                            "② 最近任务里给 Mimir 卡片加锁\n" +
+                            "③ 不要在最近任务里划掉它",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }.onFailure { toast(context, it) }
+                        },
+                    ) { Text("打开应用详情") }
+                }
+            }
+
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("后端模式", style = MaterialTheme.typography.titleMedium)

@@ -80,6 +80,7 @@ class GatewayService : Service() {
         app = application as MimirApp
         // 诊断心跳：与网关运行状态无关，进程活着就在写，用来区分「进程被挂起」和「网络被拦」
         Heartbeat.start(filesDir)
+        io.github.jiang990.mimir.runtime.RunHistory.onServiceStart(this)
         createNotificationChannel()
     }
 
@@ -109,6 +110,7 @@ class GatewayService : Service() {
     }
 
     override fun onDestroy() {
+        io.github.jiang990.mimir.runtime.RunHistory.onServiceStop(this)
         shuttingDown = true
         httpServer?.stop()
         httpServer = null

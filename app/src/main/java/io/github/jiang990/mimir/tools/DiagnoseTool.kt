@@ -26,6 +26,16 @@ object DiagnoseTool : MimirTool {
         put("properties", buildJsonObject { })
     }
 
-    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult =
-        ToolResult.ok(SelfReport.jsonText(SelfReport.build()))
+    override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        // 把「进程生命周期」并进自述报告：被厂商电量策略杀掉时没有 crash 日志，
+        // run_history 是唯一能区分「进程没了」与「网关卡住」的证据
+        val base = kotlinx.serialization.json.Json
+            .parseToJsonElement(SelfReport.jsonText(SelfReport.build()))
+            .jsonObject
+        val merged = kotlinx.serialization.json.buildJsonObject {
+            base.forEach { (k, v) -> put(k, v) }
+            put("run_history", io.github.jiang990.mimir.runtime.RunHistory.summary(ctx.appContext))
+        }
+        return ToolResult.ok(merged.toString())
+    }
 }
