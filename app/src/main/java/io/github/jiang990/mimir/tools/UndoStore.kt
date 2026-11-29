@@ -199,8 +199,19 @@ object UndoStore {
                             } else {
                                 put("size_bytes", bytes.coerceAtLeast(0L))
                             }
-                            // 目录删除无法整体快照，不能给审阅者 reversible:true 的错觉
-                            put("reversible", !isDir)
+                            // 目录删除无法整体快照，不能给审阅者 reversible:true 的错觉；
+                            // 路径本来就不存在时也没有东西可撤销，同样不能报可逆
+                            val deleteReversible = exists && !isDir
+                            put("reversible", deleteReversible)
+                            put(
+                                "reversible_reason",
+                                when {
+                                    !exists -> "路径不存在，没有内容可删（不会签发任何实际删除动作）"
+                                    isDir -> "目录不可整体快照，删除后无法恢复"
+                                    sizeUnknown -> "文件体积未知，可能超过备份上限，不保证可还原"
+                                    else -> "删除前会备份原文件，可用撤销点还原"
+                                },
+                            )
                             if (isDir) {
                                 put(
                                     "rollback_limitation",

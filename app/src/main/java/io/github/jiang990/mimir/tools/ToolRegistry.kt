@@ -16,6 +16,8 @@ import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -252,6 +254,21 @@ class ToolRegistry(
                     if (preview != null) put("preview", preview)
                     // 让审阅者看到「将安装哪个文件」：路径、大小、内容哈希、签名证书指纹
                     if (artifact != null) put("target", artifact.second)
+                    // 摘要覆盖了哪些内容必须可见：否则「卡片上有哈希」与「令牌绑定了哈希」
+                    // 从外部无法区分，审阅者核对卡片就失去意义
+                    putJsonObject("bound_to") {
+                        put("arguments", args.toString())
+                        put("target_digest", artifact?.first ?: JsonNull)
+                        putJsonArray("covered_fields") {
+                            add(JsonPrimitive("arguments"))
+                            if (artifact != null) {
+                                add(JsonPrimitive("target.path"))
+                                add(JsonPrimitive("target.size_bytes"))
+                                add(JsonPrimitive("target.sha256"))
+                                add(JsonPrimitive("target.signer_sha256"))
+                            }
+                        }
+                    }
                     if (tool.mutating(args)) {
                         put(
                             "reversible",
