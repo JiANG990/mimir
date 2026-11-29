@@ -248,6 +248,33 @@ object SelfCheckTool : MimirTool {
                             }
                         })
                     }
+
+                    // 区间探针：schema 声明了 minimum/maximum 就必须真的拦住越界值，
+                    // 否则「声明了却没校验」和「静默夹取」一样会让调用方拿到与参数不符的结果。
+                    val minBound = (prop["minimum"] as? JsonPrimitive)?.content?.toDoubleOrNull()
+                    val maxBound = (prop["maximum"] as? JsonPrimitive)?.content?.toDoubleOrNull()
+                    if (minBound != null || maxBound != null) {
+                        results.add(assertCase("schema_range:${tool.name}:$key") {
+                            val probe = when {
+                                minBound != null -> minBound.toLong() - 1
+                                maxBound != null -> maxBound.toLong() + 1
+                                else -> return@assertCase null
+                            }
+                            val args = buildProbeArgs(
+                                required,
+                                key,
+                                properties,
+                                buildJsonObject { put(key, probe) },
+                            ) ?: return@assertCase null
+                            val guardReason = SchemaGuard.check(tool.name, tool.inputSchema(), args)
+                            val reason = tool.validate(args)
+                            if (guardReason.isNullOrBlank() && reason.isNullOrBlank()) {
+                                "SchemaGuard 与 validate() 都接受了越界值 $key=$probe（声明区间 $minBound..$maxBound）"
+                            } else {
+                                null
+                            }
+                        })
+                    }
                 }
             }
 

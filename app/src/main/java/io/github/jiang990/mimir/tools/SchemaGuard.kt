@@ -18,6 +18,9 @@ import kotlinx.serialization.json.JsonPrimitive
  * array/object，含 type 数组与 null 类型）、`enum`、`minimum`/`maximum`、
  * `minLength`/`maxLength`。`pattern`、`oneOf`、`items` 等关键字目前没有任何工具的
  * schema 使用，因此不解释。
+ *
+ * 另外认一个非标准关键字 `x-error-hint`：违反该字段声明时，把里面的提示附在报错后面，
+ * 让调用方从报错本身就能看出正确的调用方式，不必回查 tools/list。
  */
 internal object SchemaGuard {
 
@@ -53,10 +56,10 @@ internal object SchemaGuard {
                 return "参数 $key 需为 ${declared.joinToString("|")}（当前为 null）"
             }
 
-            typeError(key, declaredTypes, value)?.let { return it }
-            enumError(key, decl, value)?.let { return it }
-            numberRangeError(key, decl, value)?.let { return it }
-            stringLengthError(key, decl, value)?.let { return it }
+            typeError(key, declaredTypes, value)?.let { return withHint(decl, it) }
+            enumError(key, decl, value)?.let { return withHint(decl, it) }
+            numberRangeError(key, decl, value)?.let { return withHint(decl, it) }
+            stringLengthError(key, decl, value)?.let { return withHint(decl, it) }
         }
         return null
     }
@@ -114,10 +117,12 @@ internal object SchemaGuard {
         val primitive = value as? JsonPrimitive ?: return null
         if (primitive.isString) return null
         val current = primitive.content.toDoubleOrNull() ?: return null
-        val minText = (decl["minimum"] as? JsonPrimitive)?.content
-        val maxText = (decl["maximum"] as? JsonPrimitive)?.content
-        val min = minText?.toDoubleOrNull()
-        val max = maxText?.toDoubleOrNull()
+        val minRaw = (decl["minimum"] as? JsonPrimitive)?.content
+        val maxRaw = (decl["maximum"] as? JsonPrimitive)?.content
+        val min = minRaw?.toDoubleOrNull()
+        val max = maxRaw?.toDoubleOrNull()
+        val minText = formatBound(minRaw)
+        val maxText = formatBound(maxRaw)
         return when {
             min != null && max != null && (current < min || current > max) ->
                 "参数 $key 需在 $minText..$maxText 之间（当前 ${primitive.content}）"
@@ -148,5 +153,27 @@ internal object SchemaGuard {
     private fun display(value: JsonElement): String = when (value) {
         is JsonPrimitive -> value.content
         else -> value.toString()
+    }
+
+    /**
+     * 边界值展示：整数值不写成 `1.0`，让报错里的区间可以直接照着调用。
+     * 非整数（如 scrim 的 0.1..1.0）保持 schema 里的原始字面量。
+     */
+    private fun formatBound(raw: String?): String {
+        if (raw == null) return ""
+        val number = raw.toDoubleOrNull() ?: return raw
+        val integral = number.isFinite() && number % 1.0 == 0.0 &&
+            number >= -9.0e15 && number <= 9.0e15
+        return if (integral) number.toLong().toString() else raw
+    }
+
+    /**
+     * 属性声明可选 `x-error-hint`：越界时补一句「该怎么调用」，
+     * 让调用方不必再翻 tools/list 就能自己纠正参数。
+     */
+    private fun withHint(decl: JsonObject, message: String): String {
+        val hint = (decl["x-error-hint"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+            ?: return message
+        return "$message；$hint"
     }
 }

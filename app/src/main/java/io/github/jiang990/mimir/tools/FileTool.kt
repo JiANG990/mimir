@@ -155,6 +155,22 @@ object FileTool : MimirTool {
         val path = args.stringOrNull("path")?.trim()
         if (path.isNullOrBlank()) return "缺少参数 path"
         if (op == "write" && args.stringOrNull("data_b64") == null) return "write 需要参数 data_b64"
+        if (op == "read") {
+            // 以前是 coerce 静默夹取：limit=0 会变成 1 字节、limit=5000000 会截成 1 MiB，
+            // 调用方拿到的数据与字面参数不符却没有任何信号。改成显式拒绝并给出正确用法。
+            // offset 超过文件尾不在此列：那是分页读到末尾的正常终止，返回空内容。
+            val offset = args.intOrNull("offset")
+            if (offset != null && offset < 0) {
+                return "invalid_arguments: 参数 offset 需 >= 0（当前 $offset）；分页请从 0 开始"
+            }
+            val limit = args.intOrNull("limit")
+            if (limit != null && limit < 1) {
+                return "invalid_arguments: 参数 limit 需 >= 1（当前 $limit）；要读全文请省略 limit"
+            }
+            if (limit != null && limit > MAX_READ_BYTES) {
+                return "invalid_arguments: 参数 limit 需 <= $MAX_READ_BYTES（当前 $limit）；超过上限请配合 offset 分页"
+            }
+        }
         if (!path.startsWith("/")) return "invalid_arguments: path 必须是绝对路径（以 / 开头）：$path"
         if (path.any { it < ' ' || it == '\u007F' }) {
             return "invalid_arguments: 路径含控制字符（禁止 NUL/换行/制表符等）：${path.map { if (it < ' ' || it == '\u007F') "\\u%04x".format(it.code) else it.toString() }.joinToString("")}"
@@ -228,11 +244,16 @@ object FileTool : MimirTool {
             }
             putJsonObject("offset") {
                 put("type", "integer")
-                put("description", "read 起始字节，默认 0")
+                put("minimum", 0)
+                put("description", "read 起始字节，默认 0；超过文件长度时返回空内容而非报错")
+                put("x-error-hint", "分页请从 0 开始，按 limit 递增")
             }
             putJsonObject("limit") {
                 put("type", "integer")
-                put("description", "read 最多读取字节，默认 1 MiB")
+                put("minimum", 1)
+                put("maximum", MAX_READ_BYTES)
+                put("description", "read 最多读取字节，默认 1 MiB，上限 1 MiB")
+                put("x-error-hint", "要读全文请省略 limit；超过上限请配合 offset 分页")
             }
             putJsonObject("force") {
                 put("type", "boolean")
