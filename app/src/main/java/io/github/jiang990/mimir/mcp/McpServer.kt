@@ -172,7 +172,7 @@ class McpServer(
         val uri = params.stringOrNull("uri")
             ?: throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "resources/read 缺少 uri")
         val text = when (uri) {
-            SELF_URI -> SelfReport.text()
+            SELF_URI -> registry.selfReport().toString()
             POLICY_URI -> POLICY_TEXT
             else -> throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
         }

@@ -48,6 +48,21 @@ class ToolRegistry(
         ScreenMetrics.init(appContext)
     }
 
+    /**
+     * `mimir://self` 与 `diagnose` 共用的完整自述：运行时快照 + 运行历史 + 进程终止原因。
+     * 进程终止取证需要特权 shell，所以放在这里而不是 SelfReport 里（后者只有进程内数据）。
+     */
+    suspend fun selfReport(): JsonObject {
+        val base = kotlinx.serialization.json.Json
+            .parseToJsonElement(io.github.jiang990.mimir.diag.SelfReport.text())
+            .jsonObject
+        return buildJsonObject {
+            base.entries.forEach { entry -> put(entry.key, entry.value) }
+            put("run_history", io.github.jiang990.mimir.runtime.RunHistory.summary(appContext))
+            put("process_death", ProcessDeathProbe.collect(shellRunner, appContext))
+        }
+    }
+
     /** 全部工具（含占位），UI 能力页与后续里程碑共用。 */
     val catalog: List<MimirTool> = listOf(
         // 自检 2：任何后端下都可用（不依赖特权）
