@@ -301,19 +301,24 @@ class HttpGatewayServer(
                 probeFails += 1
                 GatewayState.httpSelfCheck.value = "自连接探活失败（连续 $probeFails 次）：127.0.0.1:$port 无响应"
                 LogBus.error("自连接探活失败，第 $probeFails 次（127.0.0.1:$port）")
-                if (probeFails >= 2) {
-                    LogBus.error("连续探活失败，重建监听 socket")
+                // 阈值从 2 提到 3：业务线程池短时饱和时，一次误判就拆监听代价太大
+                if (probeFails >= 3) {
+                    LogBus.error("连续 $probeFails 次探活失败，尝试重建监听 socket")
                     // 进重建前清掉自身中断标志，否则 startLocked() 会被自己打断
                     Thread.interrupted()
+                    var rebuilt = false
                     synchronized(socketLock) {
                         if (!running || generation != watchdogGeneration) return@Thread
                         stopLocked()
-                        runCatching { startLocked() }.onFailure { t ->
-                            GatewayState.httpSelfCheck.value = "重建监听失败：${errText(t)}"
-                            LogBus.error("重建监听失败：${errText(t)}")
-                        }
+                        rebuilt = runCatching { startLocked() }.onFailure { t ->
+                            GatewayState.httpSelfCheck.value = "重建监听失败：${errText(t)}（下一个周期重试）"
+                            LogBus.error("重建监听失败，继续重试：${errText(t)}")
+                        }.isSuccess
                     }
-                    return@Thread
+                    // 以前这里 return@Thread：重建失败一次就永久没有看门狗，端口从此 000。
+                    // 现在无条件继续循环：成功清零，失败保留计数让下一轮再试。
+                    probeFails = if (rebuilt) 0 else 2
+                    continue
                 }
             }
         }, "mimir-http-watchdog").apply {
@@ -407,6 +412,18 @@ class HttpGatewayServer(
                 } catch (t: Throwable) {
                     if (t is java.util.concurrent.RejectedExecutionException) {
                         LogBus.warn("连接数已达上限 $MAX_CONNECTIONS，拒绝新连接：${accepted.inetAddress?.hostAddress}")
+                        // 静默 close 会让客户端只看到「连接被重置」，分不清是忙还是坏。
+                        // 直接在 accept 线程上写一个 503（1s 内写完，不占业务线程池）。
+                        runCatching {
+                            accepted.soTimeout = 1_000
+                            val body = "{\"code\":\"busy\",\"error\":\"连接数已达上限，请稍后重试\"}"
+                            val raw = "HTTP/1.1 503 Service Unavailable\r\n" +
+                                "Content-Type: application/json; charset=utf-8\r\n" +
+                                "Retry-After: 1\r\n" +
+                                "Content-Length: ${body.toByteArray().size}\r\n" +
+                                "Connection: close\r\n\r\n$body"
+                            accepted.getOutputStream().apply { write(raw.toByteArray()); flush() }
+                        }
                     } else {
                         LogBus.error("派发连接任务失败：${errText(t)}")
                     }
@@ -421,6 +438,9 @@ class HttpGatewayServer(
     }
 
     private fun handleConnection(client: Socket) {
+        // 连接计数必须配平：只加不减会让状态页与诊断数字越来越离谱
+        var countedInternally = false
+        var countedExternally = false
         try {
             // 读超时，避免空闲连接长期占线程
             runCatching { client.soTimeout = 10_000 }
@@ -431,8 +451,10 @@ class HttpGatewayServer(
             val internal = isInternalProbe(client, ip)
             if (internal) {
                 GatewayState.internalConnectionCount.value += 1
+                countedInternally = true
             } else {
                 GatewayState.connectionCount.value += 1
+                countedExternally = true
                 GatewayState.lastPeer.value = ip
             }
             GatewayState.lastAcceptElapsedMs.value = SystemClock.elapsedRealtime()
@@ -459,6 +481,8 @@ class HttpGatewayServer(
             LogBus.warn("连接处理异常：${errText(t)}")
         } finally {
             runCatching { client.close() }
+            if (countedInternally) GatewayState.internalConnectionCount.update { (it - 1).coerceAtLeast(0) }
+            if (countedExternally) GatewayState.connectionCount.update { (it - 1).coerceAtLeast(0) }
         }
     }
 
