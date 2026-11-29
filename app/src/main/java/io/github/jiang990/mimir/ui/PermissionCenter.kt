@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -39,10 +40,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.privilege.BackendManager
+import io.github.jiang990.mimir.privilege.BackendMode
 import io.github.jiang990.mimir.privilege.RootState
 import io.github.jiang990.mimir.privilege.ShizukuBackend
 import io.github.jiang990.mimir.privilege.ShizukuState
+import io.github.jiang990.mimir.settings.GatewaySettings
 import kotlinx.coroutines.launch
 
 /**
@@ -61,6 +65,8 @@ fun PermissionCenter(onBack: () -> Unit) {
     val rootState by manager.rootState.collectAsState()
     val shizukuState by manager.shizukuState.collectAsState()
     val powerManager = remember { context.getSystemService(PowerManager::class.java) }
+    val app = remember { context.applicationContext as MimirApp }
+    val settings by app.settings.settings.collectAsState(initial = GatewaySettings())
 
     var notifyGranted by remember { mutableStateOf(notificationsEnabled(context)) }
     var batteryExempt by remember {
@@ -179,6 +185,27 @@ fun PermissionCenter(onBack: () -> Unit) {
                         actionLabel = "去允许",
                         onAction = { openUnknownSourcesSettings(context) },
                     )
+                }
+            }
+
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("后端模式", style = MaterialTheme.typography.titleMedium)
+                    HorizontalDivider()
+                    Text(
+                        text = "自动：优先 Root，其次 Shizuku；强制模式只用于排障，对应通道不可用时特权工具会直接失败。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BackendMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.backendMode == mode,
+                                onClick = { scope.launch { app.settings.setBackendMode(mode) } },
+                                label = { Text(mode.label) },
+                            )
+                        }
+                    }
                 }
             }
 
