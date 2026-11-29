@@ -30,12 +30,15 @@ object ApprovalGate {
     private val counter = AtomicLong(0)
 
     /** 参数指纹：工具名 + 去掉 confirm 后的规范化 JSON，取 sha256。 */
-    fun fingerprint(tool: String, args: JsonObject): String {
+    fun fingerprint(tool: String, args: JsonObject, artifactDigest: String = ""): String {
         val body = args.entries
             .filter { it.key != "confirm" }
             .sortedBy { it.key }
             .joinToString("&") { "${it.key}=${it.value}" }
-        val bytes = MessageDigest.getInstance("SHA-256").digest("$tool|$body".toByteArray())
+        // artifactDigest 是被操作对象的身份（见 update/UpdateArtifact）：为空时行为与以前一致，
+        // 非空时「同一个包」才复用同一枚令牌，包被换掉旧令牌自动失效。
+        val bytes = MessageDigest.getInstance("SHA-256")
+            .digest("$tool|$body|$artifactDigest".toByteArray())
         return bytes.joinToString("") { "%02x".format(it) }
     }
 

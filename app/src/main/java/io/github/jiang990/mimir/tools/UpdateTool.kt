@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.update.UpdateArtifact
 import io.github.jiang990.mimir.BuildConfig
 import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.mcp.stringOrNull
@@ -235,6 +236,20 @@ object UpdateTool : MimirTool {
                     put("hint", "本工具不自行下载安装包，避免一次调用长时间阻塞在下载上")
                 }.toString(),
             )
+
+        // 验签前置：签名与当前安装版本不一致的包一律拒绝，系统安装器路径同样适用
+        val artifact = UpdateArtifact.infoFor(ctx.appContext, apk)
+        if (!artifact.signerMatchesInstalled) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "update_signature_mismatch")
+                    put("path", apk.absolutePath)
+                    put("signer_sha256", artifact.signerSha256)
+                    put("error", "安装包签名与本机当前版本不一致，已拒绝安装")
+                    put("hint", "请确认下载源是官方 Release；签名不一致的包不会被执行动作为安装")
+                }.toString(),
+            )
+        }
 
         // 优先用特权通道静默安装（pm install -r -d）；后端不可用/未授权时回落到系统安装器。
         // silentInstall 内部已做「安装包不存在、复制失败、pm install 失败」的细分，

@@ -46,10 +46,15 @@ data class GatewaySettings(
     val lastRunning: Boolean = false,
     /** 特权后端模式（自动 / 强制 Root / 强制 Shizuku） */
     val backendMode: BackendMode = BackendMode.AUTO,
-    /** 检查到新版本后自动下载并安装（默认开） */
+    /** 检查到新版本后自动下载（默认开）；是否自动安装由 silentInstall 决定 */
     val autoUpdate: Boolean = true,
-    /** 优先走特权通道静默安装；不可用时由 UI 回落到系统安装器（默认开） */
-    val silentInstall: Boolean = true,
+    /**
+     * 静默安装（默认关）。
+     *
+     * 开启后安装不经过系统安装器、也不经过审批令牌，等于把「替换整个应用」这条路径
+     * 移出审批体系。默认必须关，只能由用户在界面上显式打开。
+     */
+    val silentInstall: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -111,7 +116,7 @@ class SettingsStore(context: Context) {
                 ?.let { name -> runCatching { BackendMode.valueOf(name) }.getOrNull() }
                 ?: BackendMode.AUTO,
             autoUpdate = this[KEY_AUTO_UPDATE] ?: true,
-            silentInstall = this[KEY_SILENT_INSTALL] ?: true,
+            silentInstall = this[KEY_SILENT_INSTALL] ?: false,
         )
     }
 

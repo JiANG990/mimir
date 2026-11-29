@@ -127,6 +127,15 @@ object UpdateInstaller {
      * 安装成功后系统会杀掉并重启本应用，这里不主动退出进程。
      */
     suspend fun silentInstall(context: Context, file: File): InstallOutcome = withContext(Dispatchers.IO) {
+        // 验签前置：静默安装绕过系统安装器，是唯一能整体替换应用的路径，
+        // 因此必须确认「这个包是本应用官方签名的」，而不是只看文件存在。
+        val artifact = UpdateArtifact.infoFor(context, file)
+        if (!artifact.signerMatchesInstalled) {
+            return InstallOutcome.Failed(
+                "安装包签名与本机当前版本不一致，已拒绝安装（签名 ${artifact.signerSha256.take(16)}）",
+            )
+        }
+
         if (!file.isFile || file.length() <= 0L) {
             return@withContext InstallOutcome.Failed("安装包不存在或为空")
         }

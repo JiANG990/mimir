@@ -54,6 +54,7 @@ import io.github.jiang990.mimir.update.UpdateCheckException
 import io.github.jiang990.mimir.update.UpdateChecker
 import io.github.jiang990.mimir.update.UpdateFailure
 import io.github.jiang990.mimir.update.UpdateInfo
+import io.github.jiang990.mimir.update.UpdateArtifact
 import io.github.jiang990.mimir.update.UpdateInstaller
 import java.io.File
 import kotlinx.coroutines.launch
@@ -111,6 +112,34 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
         when (val outcome = UpdateInstaller.silentInstall(context, file)) {
             is InstallOutcome.InstalledSilently -> {
                 silentError = null
+                // 静默安装没有系统安装器这一步，事后知情只能靠通知，所以必须留痕
+                runCatching {
+                    val artifact = UpdateArtifact.infoFor(context, file)
+                    val manager = android.app.NotificationManager::class.java
+                        .let { context.getSystemService(it) }
+                    val channelId = "mimir-update"
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        manager.createNotificationChannel(
+                            android.app.NotificationChannel(
+                                channelId,
+                                "应用更新",
+                                android.app.NotificationManager.IMPORTANCE_DEFAULT,
+                            ),
+                        )
+                    }
+                    manager.notify(
+                        1001,
+                        androidx.core.app.NotificationCompat.Builder(context, channelId)
+                            .setSmallIcon(io.github.jiang990.mimir.R.drawable.ic_tile)
+                            .setContentTitle("已静默安装 ${info.versionName}")
+                            .setContentText(
+                                "version_code=${artifact.versionCode}，" +
+                                    "${artifact.sizeBytes / 1024}KB，sha256=${artifact.sha256.take(16)}…",
+                            )
+                            .setAutoCancel(true)
+                            .build(),
+                    )
+                }
                 Toast.makeText(context, "已静默安装，应用即将重启", Toast.LENGTH_LONG).show()
                 updateState = UpdateUiState.Idle
             }
@@ -350,7 +379,8 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                                     updateState = UpdateUiState.Available(info)
                                     return@launch
                                 }
-                                // 自动更新：下载完成后直接尝试静默安装，不等用户再点
+                                // 自动更新只做「下载」：安装必须由用户点击，或由设置里的
+                                // 静默安装开关显式授权，不能一条链路同时绕过系统安装器与审批
                                 silentError = null
                                 updateState = UpdateUiState.Downloading(info, 0f)
                                 try {
@@ -361,7 +391,7 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                                         )
                                     }
                                     updateState = UpdateUiState.Downloaded(info, file)
-                                    applyDownloaded(info, file)
+                                    if (settings.silentInstall) applyDownloaded(info, file)
                                 } catch (t: Throwable) {
                                     updateState = UpdateUiState.Failed(UpdateFailure.DOWNLOAD)
                                 }

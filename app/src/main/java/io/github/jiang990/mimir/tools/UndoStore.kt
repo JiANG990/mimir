@@ -162,7 +162,18 @@ object UndoStore {
                             put("existed_before", existed)
                             put("old_size", oldSize)
                             // 受保护路径不备份；超过备份上限也回滚不了。两者都必须给计算结果而不是常量
-                            put("reversible", !protectedPath && (!existed || oldSize <= MAX_BACKUP_BYTES))
+                            val reversible = !protectedPath && (!existed || oldSize <= MAX_BACKUP_BYTES)
+                            put("reversible", reversible)
+                            // 把判定依据摊开，审阅者不用读源码就知道 reversible 是怎么算出来的
+                            put(
+                                "reversible_reason",
+                                when {
+                                    protectedPath -> "系统关键路径不备份，覆盖后无法回滚"
+                                    !existed -> "此前不存在，撤销将删除该文件"
+                                    oldSize > MAX_BACKUP_BYTES -> "原文件超过备份上限，覆盖后无法回滚"
+                                    else -> "会先备份原文件再覆盖，可用撤销点还原"
+                                },
+                            )
                         }
                     }
                     "delete" -> {

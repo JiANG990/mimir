@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.update.UpdateArtifact
 import android.content.Context
 import android.os.SystemClock
 import io.github.jiang990.mimir.log.LogBus
@@ -226,10 +227,18 @@ class ToolRegistry(
 
         // 高危操作二次确认：第一次只发批准令牌与动作摘要，拿到 confirm 才真执行
         ApprovalPolicy.requiresApproval(tool, args)?.let { action ->
-            val fingerprint = ApprovalGate.fingerprint(tool.name, args)
+            val approvalCtx = ToolContext(appContext, backend, shellRunner)
+            // 审批必须绑定「被操作对象」：只摘要参数时，同一组参数在对象被替换后依然通过。
+            // 目前只有 update install 有实体对象（缓存里的 APK），其余工具返回 null。
+            val artifact = if (tool.name == "update") {
+                UpdateArtifact.compute(approvalCtx.appContext)
+            } else {
+                null
+            }
+            val fingerprint = ApprovalGate.fingerprint(tool.name, args, artifact?.first.orEmpty())
             val confirm = args.stringOrNull("confirm")
             if (confirm.isNullOrBlank()) {
-                val preflightCtx = ToolContext(appContext, backend, shellRunner)
+                val preflightCtx = approvalCtx
                 // 顺序必须是「状态预检 → 发令牌」：令牌只是 arguments 的摘要，同一组参数
                 // 恒等；若先 issue，撤销点前提已失效也会拿到一张 approval_required 卡片。
                 UndoStore.preflight(preflightCtx, tool, args)?.let { return ToolResult.error(it) }
@@ -241,6 +250,8 @@ class ToolRegistry(
                     put("tool", tool.name)
                     put("action", action)
                     if (preview != null) put("preview", preview)
+                    // 让审阅者看到「将安装哪个文件」：路径、大小、内容哈希、签名证书指纹
+                    if (artifact != null) put("target", artifact.second)
                     if (tool.mutating(args)) {
                         put(
                             "reversible",
@@ -258,6 +269,20 @@ class ToolRegistry(
                 }.toString()
                 LogBus.warn("高危操作待批准：${tool.name} / $action", sourceIp, tool.name)
                 return ToolResult.error(payload)
+            }
+            // 确认时重新计算对象指纹：签发后被替换的包必须拒绝，而不是照装
+            if (artifact != null) {
+                val nowArtifact = UpdateArtifact.compute(approvalCtx.appContext)
+                if (nowArtifact == null || nowArtifact.first != artifact.first) {
+                    return ToolResult.error(
+                        buildJsonObject {
+                            put("code", "update_artifact_changed")
+                            put("tool", tool.name)
+                            put("error", "待安装的更新包在审批之后发生了变化，本次批准已作废，请重新检查更新")
+                            put("note", "撤销点与审批令牌都没有消耗；重新调用会基于新文件签发新的令牌")
+                        }.toString(),
+                    )
+                }
             }
             ApprovalGate.consume(confirm, tool.name, fingerprint)?.let { reason ->
                 // 令牌无效时不要只回一句错误：直接把重新签发的 approval_required 一起返回，
