@@ -4,6 +4,7 @@ import io.github.jiang990.mimir.diag.SelfReport
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonObject
 
 /**
  * `diagnose`：让 Mimir 陈述自己的运行时状态（监听、accept 线程、计数器、白名单、最近错误）。
@@ -33,7 +34,7 @@ object DiagnoseTool : MimirTool {
             .parseToJsonElement(SelfReport.jsonText(SelfReport.build()))
             .jsonObject
         val merged = kotlinx.serialization.json.buildJsonObject {
-            base.forEach { (k, v) -> put(k, v) }
+            base.entries.forEach { entry -> put(entry.key, entry.value) }
             put("run_history", io.github.jiang990.mimir.runtime.RunHistory.summary(ctx.appContext))
         }
         return ToolResult.ok(merged.toString())
