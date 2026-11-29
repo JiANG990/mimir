@@ -147,6 +147,19 @@ object UpdateTool : MimirTool {
                     "update_settings_note",
                     "auto_update 表示检查到新版本后自动下载并安装；silent_install 为 true 时安装不弹系统安装器",
                 )
+                // 升级契约：谁发起、谁核对、哪些兜底由 App 侧保证。调用方不必猜。
+                putJsonObject("upgrade_contract") {
+                    put("controlled_by", "MCP 调用方；App 不会在无批准的情况下安装")
+                    putJsonArray("flow") {
+                        add(JsonPrimitive("check → 得知是否有新版（不下载）"))
+                        add(JsonPrimitive("download → 下载并返回 sha256/signer_sha256/artifact_digest，不签发令牌"))
+                        add(JsonPrimitive("核对 → 调用方用独立通道自行计算哈希比对"))
+                        add(JsonPrimitive("install → 审批卡片绑定同一份 artifact_digest，文件被换即 update_artifact_changed"))
+                    }
+                    put("app_fallbacks", "静默安装默认关闭；关闭时 install 走系统安装器由用户确认；" +
+                        "签名与已装版本不一致拒绝；缓存版本不高于已装版本返回 already_latest；" +
+                        "auto_update 仅自动下载，是否自动安装单独由 silent_install 决定")
+                }
                 if (cached == null) {
                     put("cached_apk", JsonNull)
                 } else {
