@@ -1,5 +1,7 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.booleanOrNull
+import io.github.jiang990.mimir.mcp.stringOrNull
 import kotlinx.serialization.json.JsonObject
 
 /**
