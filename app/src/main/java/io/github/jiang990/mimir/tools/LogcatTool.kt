@@ -35,6 +35,8 @@ object LogcatTool : MimirTool {
      * 行数，调用方无法预期；现在统一在签批准令牌之前拒绝，缺省时才用默认值。
      */
     override fun validate(args: JsonObject): String? {
+        // 未知参数兜底：本工具 override 了 validate，默认实现不会自动生效。
+        rejectUnknownArguments(args)?.let { return it }
         val raw = args["lines"] ?: return null
         val primitive = raw as? JsonPrimitive
             ?: return "lines 需为整数（当前为非标量 JSON 值）"

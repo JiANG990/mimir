@@ -151,7 +151,9 @@ object SelfCheckTool : MimirTool {
                     put("path", path)
                 }
                 val reason = fileTool.validate(probeArgs)
-                if (!reason.isNullOrBlank()) {
+                // 只断言「没有被当成受保护路径」：路径不存在时报 not_found 是正确行为，
+                // 不能因为任何一次拒绝就算失败。
+                if (reason != null && "protected_path" in reason) {
                     "file.validate({op:delete, path:$path}) 被当成受保护路径拦下了：$reason" +
                         "（该路径是用户文件，保护范围过宽会让用户没法规过头像/截图等普通文件）"
                 } else {
