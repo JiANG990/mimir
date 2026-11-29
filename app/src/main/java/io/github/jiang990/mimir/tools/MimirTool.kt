@@ -111,19 +111,27 @@ interface MimirTool {
      * 静默吞掉 schema 里没有的参数。返回 `错误码: 说明` 由网关映射成结构化错误。
      */
     fun rejectUnknownArguments(args: JsonObject): String? {
-        val declared = declaredPropertyKeys()
-        if (declared.isEmpty()) return null
+        // null = schema 没声明 properties，签不出契约，不做兜底（避免误杀合法的自由参数）。
+        // 空集 = 明确声明「本工具不接受任何参数」，任何参数都该拒。
+        val declared = declaredPropertyKeys() ?: return null
         val unknown = args.keys - declared - setOf("confirm")
         if (unknown.isEmpty()) return null
+        if (declared.isEmpty()) {
+            return "invalid_arguments: 本工具不接受参数，收到：${unknown.joinToString(",")}"
+        }
         val allowed = declared.sorted().joinToString("|")
         return "invalid_arguments: 未知参数：${unknown.joinToString(",")}（可选 $allowed）"
     }
 
-    /** schema 里声明的 properties 键；解析失败返回空集表示「不做兜底」。 */
-    fun declaredPropertyKeys(): Set<String> = try {
-        (inputSchema()["properties"] as? JsonObject)?.keys ?: emptySet()
+    /** schema 里声明的 properties 键；`properties` 缺失或无法解析时返回 null。 */
+    fun declaredPropertyKeys(): Set<String>? = try {
+        when (val props = inputSchema()["properties"]) {
+            null -> null
+            is JsonObject -> props.keys
+            else -> null
+        }
     } catch (_: Throwable) {
-        emptySet()
+        null
     }
 
     /**
