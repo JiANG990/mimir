@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -230,6 +231,12 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                 ) {
                     Text("检查更新", style = MaterialTheme.typography.titleMedium)
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("静默安装", style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = settings.silentInstall,
+                            onCheckedChange = { scope.launch { app.settings.setSilentInstall(it) } },
+                        )
+                        Spacer(Modifier.width(12.dp))
                         Text("自动更新", style = MaterialTheme.typography.bodySmall)
                         Switch(
                             checked = settings.autoUpdate,

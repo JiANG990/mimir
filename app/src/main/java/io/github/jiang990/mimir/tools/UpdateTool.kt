@@ -41,12 +41,13 @@ object UpdateTool : MimirTool {
     override val name: String = "update"
     override val description: String =
         "查询/执行应用自更新：status=读当前版本与上次检查结果，check=联网查最新 Release，" +
-            "install=安装已下载的更新包（需批准；拉起系统安装器，安装过程仍需用户在设备上确认）"
+            "download=只下载不安装（返回 sha256 与签名指纹，不签发批准令牌），" +
+            "install=安装已下载的更新包（需批准；优先静默安装，否则拉起系统安装器）"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.NET)
 
-    private val OPS = setOf("status", "check", "install")
+    private val OPS = setOf("status", "check", "download", "install")
 
     /** 更新缓存目录名（与 [UpdateInstaller] 约定一致）。 */
     private const val UPDATE_DIR = "update"
@@ -65,8 +66,8 @@ object UpdateTool : MimirTool {
     override fun validate(args: JsonObject): String? {
         rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
-            ?: return "invalid_arguments: 缺少参数 op（status|check|install）"
-        if (op !in OPS) return "invalid_arguments: op 非法：$op（可选 status|check|install）"
+            ?: return "invalid_arguments: 缺少参数 op（status|check|download|install）"
+        if (op !in OPS) return "invalid_arguments: op 非法：$op（可选 status|check|download|install）"
         val confirm = args["confirm"]
         if (confirm != null) {
             val primitive = confirm as? JsonPrimitive
@@ -83,13 +84,14 @@ object UpdateTool : MimirTool {
             putJsonObject("op") {
                 put("type", "string")
                 put("enum", buildJsonArray {
-                    listOf("status", "check", "install").forEach {
+                    listOf("status", "check", "download", "install").forEach {
                         add(kotlinx.serialization.json.JsonPrimitive(it))
                     }
                 })
                 put(
                     "description",
-                    "status=读当前版本与上次检查结果（不联网）/ check=联网检查最新 Release / install=安装已下载的更新包",
+                    "status=读当前版本与上次检查结果（不联网）/ check=联网检查最新 Release / " +
+                        "download=只下载不安装并返回 sha256 与签名指纹（不签发令牌）/ install=安装已下载的更新包",
                 )
             }
             putJsonObject("confirm") {
@@ -102,12 +104,13 @@ object UpdateTool : MimirTool {
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
-        if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（status|check|install）")
+        if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（status|check|download|install）")
         return when (op) {
             "status" -> status(ctx)
             "check" -> check(ctx)
+            "download" -> download(ctx)
             "install" -> install(ctx)
-            else -> ToolResult.error("不支持的 op：$op（可选 status|check|install）")
+            else -> ToolResult.error("不支持的 op：$op（可选 status|check|download|install）")
         }
     }
 
@@ -224,6 +227,67 @@ object UpdateTool : MimirTool {
         )
     }
 
+    // -------------------------------------------------------------- download
+
+    /**
+     * 只下载、不安装、**不签发批准令牌**：把「装不装」的决策留给调用方。
+     *
+     * 返回 sha256 / signer_sha256 / signer_matches_installed / artifact_digest，
+     * 调用方核对无误后再走 install；install 的令牌绑定同一份 artifact_digest，
+     * 文件在审批后被替换会得到 update_artifact_changed。
+     */
+    private suspend fun download(ctx: ToolContext): ToolResult {
+        val info = try {
+            withContext(Dispatchers.IO) { UpdateChecker.check(BuildConfig.VERSION_CODE) }
+        } catch (e: UpdateCheckException) {
+            return updateCheckFailed(e.failure, e.message)
+        } catch (t: Throwable) {
+            return updateCheckFailed(UpdateFailure.UNKNOWN, null)
+        }
+        lastCheckedAt = System.currentTimeMillis()
+        lastInfo = info
+        if (info == null) {
+            return ToolResult.ok(
+                buildJsonObject {
+                    put("code", "no_update")
+                    put("downloaded", false)
+                    put("current_version", BuildConfig.VERSION_NAME)
+                    put("version_code", BuildConfig.VERSION_CODE)
+                    put("summary", "已是最新版本，无需下载")
+                }.toString(),
+            )
+        }
+        val file = try {
+            UpdateInstaller.download(info) { }
+        } catch (t: Throwable) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "update_download_failed")
+                    put("failure", UpdateFailure.DOWNLOAD.name.lowercase())
+                    put("error", "下载安装包失败，请检查网络或代理后重试")
+                }.toString(),
+            )
+        }
+        val artifact = UpdateArtifact.infoFor(ctx.appContext, file)
+        val digest = UpdateArtifact.digest(artifact)
+        return ToolResult.ok(
+            buildJsonObject {
+                put("code", "downloaded")
+                put("downloaded", true)
+                put("installed", false)
+                put("path", file.absolutePath)
+                put("bytes", artifact.sizeBytes)
+                put("version_name", info.versionName)
+                put("version_code", artifact.versionCode.takeIf { it > 0 } ?: info.versionCode)
+                put("sha256", artifact.sha256)
+                put("signer_sha256", artifact.signerSha256)
+                put("signer_matches_installed", artifact.signerMatchesInstalled)
+                put("artifact_digest", digest)
+                put("next_step", "核对 sha256 与 signer_sha256 后调用 op=install；令牌与 artifact_digest 绑定")
+            }.toString(),
+        )
+    }
+
     // --------------------------------------------------------------- install
 
     /** 安装已下载的更新包：优先特权通道静默安装，后端不可用时回落到系统安装器。 */
@@ -233,7 +297,7 @@ object UpdateTool : MimirTool {
                 buildJsonObject {
                     put("code", "update_not_ready")
                     put("error", "没有已下载的更新包，请先在界面完成下载，或先执行 op=check 再下载")
-                    put("hint", "本工具不自行下载安装包，避免一次调用长时间阻塞在下载上")
+                    put("hint", "先执行 op=download 下载并核对 sha256/签名指纹，再调用 op=install")
                 }.toString(),
             )
 

@@ -397,6 +397,19 @@ object SelfCheckTool : MimirTool {
         // 卡片上的哈希必须真的被令牌绑定；大块内容不得整段回显；force 必须在
         // 每个声明了 force 的写入入口上都被识别出来。三条都从目录/策略表枚举，
         // 不点名工具，新工具接进来自动被覆盖。
+        // update 的 download 必须「能下但不签发令牌」：否则「先核哈希再决定装」这条路第一步就断了
+        results.add(assertCase("update:download:no_token") {
+            val args = buildJsonObject { put("op", "download") }
+            val reason = UpdateTool.validate(args)
+            when {
+                !reason.isNullOrBlank() -> "update op=download 被 validate 拒绝：$reason"
+                UpdateTool.mutating(args) -> "update op=download 被标记为 mutating（应只读）"
+                ApprovalPolicy.requiresApproval(UpdateTool, args) != null ->
+                    "update op=download 仍要求审批（应直接下载并返回哈希，不签发令牌）"
+                else -> null
+            }
+        })
+
         results.add(assertCase("approval:bound_to:file_write") {
             val args = buildJsonObject {
                 put("op", "write")
