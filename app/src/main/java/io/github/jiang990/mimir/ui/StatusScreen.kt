@@ -2,7 +2,6 @@ package io.github.jiang990.mimir.ui
 
 import android.content.Intent
 import android.net.Uri
-import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
@@ -87,16 +86,8 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
     val shizukuState by manager.shizukuState.collectAsState()
     val detecting by manager.detecting.collectAsState()
 
-    // 电池优化豁免状态；从系统设置返回后点「刷新」重查
-    val powerManager = remember { context.getSystemService(PowerManager::class.java) }
     // 更新检查状态机：Idle → Checking → Available/NoUpdate/Failed；Available → Downloading → Downloaded → (install)
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
-
-    var batteryExempt by remember {
-        mutableStateOf(
-            powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
-        )
-    }
 
     Column(
         modifier = Modifier
@@ -153,54 +144,6 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                     connNow = connectionCount,
                 )
                 MetricRow("最近来源", lastPeer ?: "—")
-            }
-        }
-
-        // ---- 保持后台运行（电池优化豁免） ----
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("保持后台运行", style = MaterialTheme.typography.titleMedium)
-                HorizontalDivider()
-                Text(
-                    text = if (batteryExempt) {
-                        "已豁免电池优化：切到后台后网关更不容易被冻结。"
-                    } else {
-                        "未豁免电池优化：切到后台一段时间后系统可能冻结进程，导致外部连接超时。建议加入豁免名单。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (batteryExempt) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            val intent = Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}"),
-                            )
-                            try {
-                                context.startActivity(intent)
-                            } catch (t: Throwable) {
-                                Toast.makeText(
-                                    context,
-                                    "无法打开电池优化设置：${t.message ?: t.javaClass.simpleName}",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            }
-                        },
-                    ) {
-                        Text(if (batteryExempt) "查看设置" else "去豁免")
-                    }
-                    TextButton(onClick = {
-                        batteryExempt = powerManager
-                            ?.isIgnoringBatteryOptimizations(context.packageName) ?: false
-                    }) {
-                        Text("刷新状态")
-                    }
-                }
             }
         }
 
@@ -313,7 +256,7 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
                 Text("权限", style = MaterialTheme.typography.titleMedium)
                 HorizontalDivider()
                 Text(
-                    text = "通知、电池优化、安装未知应用、Root 与 Shizuku 集中在一页，逐项显示状态并可直接申请。",
+                    text = "通知、电池优化、安装未知应用、Root 与 Shizuku 都在这一页；已授予的只显示状态，未授予的直接给入口。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
