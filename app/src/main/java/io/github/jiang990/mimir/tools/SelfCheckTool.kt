@@ -32,7 +32,7 @@ import kotlinx.serialization.json.putJsonObject
  * 拿不到 [ToolRegistry] 单例时，用公开构造函数重建一份目录（只读其 `catalog`）；
  * 构造再失败才退化为静态工具清单，并在结果里注明 `catalog_source`。
  */
-class SelfCheckTool : MimirTool {
+object SelfCheckTool : MimirTool {
 
     override val name: String = "selfcheck"
     override val description: String =
