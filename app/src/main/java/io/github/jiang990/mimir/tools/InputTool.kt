@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
@@ -35,24 +36,29 @@ object InputTool : MimirTool {
         if (op !in setOf("tap", "swipe", "text", "key")) {
             return "op 非法：$op（可选 tap|swipe|text|key）"
         }
-        // 只校验枚举是不够的：op 对应的必填参数缺了，签发的令牌就是一张空头支票
-        fun num(k: String): Int? = args.intOrNull(k)
+        // 只校验枚举是不够的：必填参数缺失、类型错误都必须在签令牌前拒绝。
+        // 缺失与类型错误分开报，避免把「传了字符串」误报成「没传」。
         when (op) {
             "tap" -> {
-                val x = num("x") ?: return "op=tap 需要参数 x 与 y"
-                val y = num("y") ?: return "op=tap 需要参数 x 与 y"
-                ScreenMetrics.check(x, y)?.let { return it }
+                val (parsed, error) = requiredInts(args, "x", "y")
+                if (error != null) return error
+                val nums = parsed!!
+                ScreenMetrics.check(nums[0], nums[1])?.let { return it }
             }
             "swipe" -> {
-                val x = num("x") ?: return "op=swipe 需要参数 x、y、x2、y2"
-                val y = num("y") ?: return "op=swipe 需要参数 x、y、x2、y2"
-                val x2 = num("x2") ?: return "op=swipe 需要参数 x、y、x2、y2"
-                val y2 = num("y2") ?: return "op=swipe 需要参数 x、y、x2、y2"
-                ScreenMetrics.check(x, y)?.let { return it }
-                ScreenMetrics.check(x2, y2)?.let { return it }
+                val (parsed, error) = requiredInts(args, "x", "y", "x2", "y2")
+                if (error != null) return error
+                val nums = parsed!!
+                ScreenMetrics.check(nums[0], nums[1])?.let { return it }
+                ScreenMetrics.check(nums[2], nums[3])?.let { return it }
             }
             "text" -> if (args.stringOrNull("text").isNullOrBlank()) return "op=text 需要参数 text（非空）"
-            "key" -> if (num("keyevent") == null) return "op=key 需要参数 keyevent（整数，如 3=HOME）"
+            "key" -> {
+                val (parsed, error) = requiredInts(args, "keyevent")
+                if (error != null) return error
+                val keyevent = parsed!![0]
+                if (keyevent !in 0..0xFFFF) return "keyevent 超出合法范围 0..65535（当前 $keyevent）"
+            }
         }
         return null
     }
@@ -184,6 +190,28 @@ object InputTool : MimirTool {
             put("success", success)
         }.toString()
         return ToolResult(text, isError = !success)
+    }
+
+    /**
+     * 读取一组必填整数参数，返回 (值数组, 错误)。
+     *
+     * 与 [intOrNull] 不同，这里能区分「缺失」与「类型/取值非法」：字符串、小数、
+     * 非标量 JSON 都会得到明确的类型文案，而不是被当成没传参。
+     */
+    private fun requiredInts(args: JsonObject, vararg keys: String): Pair<IntArray?, String?> {
+        val values = IntArray(keys.size)
+        keys.forEachIndexed { index, key ->
+            val raw = args[key] ?: return null to "缺少参数 $key（整数）"
+            val primitive = raw as? JsonPrimitive
+                ?: return null to "$key 需为整数（当前为非标量 JSON 值）"
+            if (primitive.isString) {
+                return null to "$key 需为整数（当前为字符串 \"${primitive.content}\"）"
+            }
+            val value = primitive.contentOrNull?.toIntOrNull()
+                ?: return null to "$key 需为整数（当前为 ${primitive.content}）"
+            values[index] = value
+        }
+        return values to null
     }
 
     private fun clampCoord(value: Int): Int = value.coerceIn(0, 32_767)

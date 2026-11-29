@@ -2,7 +2,9 @@ package io.github.jiang990.mimir.tools
 
 import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -22,15 +24,38 @@ object LogcatTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.SHELL, Cap.LOGCAT)
 
+    /** 单次返回的最大行数（`logcat -t` 能接受的量级，也是 schema 的上限）。 */
+    private const val MAX_LINES = 5000
+    private const val DEFAULT_LINES = 200
+
+    /**
+     * `lines` 若出现必须是整数且落在 1..[MAX_LINES]：非法值直接 invalid_arguments。
+     *
+     * 以前 call 里对 0/-1 走下限、对字符串走默认值，同样是非法输入却得到完全不同的
+     * 行数，调用方无法预期；现在统一在签批准令牌之前拒绝，缺省时才用默认值。
+     */
+    override fun validate(args: JsonObject): String? {
+        val raw = args["lines"] ?: return null
+        val primitive = raw as? JsonPrimitive
+            ?: return "lines 需为整数（当前为非标量 JSON 值）"
+        if (primitive.isString) {
+            return "lines 需为整数（当前为字符串 \"${primitive.content}\"）"
+        }
+        val lines = primitive.contentOrNull?.toIntOrNull()
+            ?: return "lines 需为整数（当前为 ${primitive.content}）"
+        if (lines !in 1..MAX_LINES) return "lines 需在 1..$MAX_LINES 之间（当前 $lines）"
+        return null
+    }
+
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
             putJsonObject("lines") {
                 put("type", "integer")
-                put("description", "返回最近多少行，默认 200，最大 2000")
+                put("description", "返回最近多少行，默认 $DEFAULT_LINES，最大 $MAX_LINES")
                 put("minimum", 1)
-                put("maximum", 2000)
-                put("default", 200)
+                put("maximum", MAX_LINES)
+                put("default", DEFAULT_LINES)
             }
             putJsonObject("filter") {
                 put("type", "string")
@@ -46,7 +71,7 @@ object LogcatTool : MimirTool {
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
-        val lines = (args.intOrNull("lines") ?: 200).coerceIn(1, 5000)
+        val lines = (args.intOrNull("lines") ?: DEFAULT_LINES).coerceIn(1, MAX_LINES)
         val pid = (args.intOrNull("pid") ?: 0).coerceAtLeast(0)
         val filter = args.stringOrNull("filter")?.trim()?.takeIf { it.isNotEmpty() }
 
