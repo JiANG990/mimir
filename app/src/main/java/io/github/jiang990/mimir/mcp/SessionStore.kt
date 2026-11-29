@@ -42,6 +42,17 @@ class SessionStore(
         return true
     }
 
+    /**
+     * 主动终止一个会话（`DELETE /mcp`）。
+     *
+     * @return true = 确实删掉了一个存在的会话；false = 本来就没有（幂等，不算错误）
+     *
+     * 与 [touch] 返回 false 的区别：这里不区分「过期」和「不存在」，都是「已经没有这个会话」。
+     * 删掉后 `/health` 的会话计数立即减少，不会像撤销表那样在 TTL 内继续占着名额。
+     */
+    @Synchronized
+    fun remove(id: String): Boolean = sessions.remove(id) != null
+
     @Synchronized
     fun count(): Int {
         prune(System.currentTimeMillis())

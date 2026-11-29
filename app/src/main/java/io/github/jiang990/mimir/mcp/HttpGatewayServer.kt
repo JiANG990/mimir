@@ -764,6 +764,9 @@ class HttpGatewayServer(
             )
             return
         }
+        // 真正从会话表里删掉（以前只写撤销表，/health 的计数在 TTL 内仍含该会话），
+        // 撤销表保留作纵深防御：万一同一个 id 又被重建，也不会被旧客户端继续用。
+        sessions.remove(sessionId)
         revokeSession(sessionId)
         GatewayState.sessionCount.value = sessions.count()
         LogBus.info("客户端终止会话 ${sessionId.take(8)}…（DELETE /mcp）", sourceIp = ip)
