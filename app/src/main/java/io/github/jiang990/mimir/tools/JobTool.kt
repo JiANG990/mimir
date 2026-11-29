@@ -32,8 +32,8 @@ object JobTool : MimirTool {
     /** job_id 白名单：与 [JobStore] 生成的 `job-<序号>` 格式一致，同时拒绝路径/命令注入字符。 */
     private val JOB_ID_PATTERN = Regex("^[A-Za-z0-9_-]{1,64}$")
 
-    /** 命令串长度上限：200KB 的命令不可能有正常用途，只会把审批卡片和日志撑爆。 */
-    private const val MAX_CMD_CHARS = 65_536
+    /** 与 shell / su_shell 共用同一定义，避免三处各写一份再次漏改。 */
+    private const val MAX_CMD_CHARS = CmdArgs.MAX_CMD_CHARS
 
     override fun mutating(args: JsonObject): Boolean {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
@@ -52,9 +52,7 @@ object JobTool : MimirTool {
                 val cmd = args.stringOrNull("cmd")
                 if (cmd.isNullOrBlank()) return "start 需要参数 cmd（不能为空白）"
                 // 长度上限同样必须在签发批准令牌之前拦住
-                if (cmd.length > MAX_CMD_CHARS) {
-                    return "invalid_arguments: 参数 cmd 长度不得超过 $MAX_CMD_CHARS（当前 ${cmd.length}）"
-                }
+                CmdArgs.lengthError(cmd)?.let { return it }
             }
             "status", "kill" -> {
                 val id = args.stringOrNull("job_id")?.trim()

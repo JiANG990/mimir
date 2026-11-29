@@ -33,7 +33,8 @@ object SuShellTool : MimirTool {
         putJsonObject("properties") {
             putJsonObject("cmd") {
                 put("type", "string")
-                put("description", "要执行的 shell 命令")
+                put("description", "要执行的 shell 命令（上限 ${CmdArgs.MAX_CMD_CHARS} 字符）")
+                put("maxLength", CmdArgs.MAX_CMD_CHARS)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")
@@ -54,6 +55,7 @@ object SuShellTool : MimirTool {
     override fun validate(args: JsonObject): String? {
         val cmd = args.stringOrNull("cmd")
         if (cmd.isNullOrBlank()) return "缺少参数 cmd（不能为空）"
+        CmdArgs.lengthError(cmd)?.let { return it }
         return null
     }
 

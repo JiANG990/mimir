@@ -37,6 +37,9 @@ import kotlinx.serialization.json.putJsonObject
  */
 object SelfCheckTool : MimirTool {
 
+    /** 长度探针只用不超过这个长度的 maxLength 造样本，避免自检自己分配几百 KB 字符串。 */
+    private const val MAX_PROBE_STRING = 200_000
+
     override val name: String = "selfcheck"
     override val description: String =
         "在工具目录上跑可执行断言，检查 annotations 一致性、schema 完整性、未知参数拒绝、" +
@@ -275,6 +278,28 @@ object SelfCheckTool : MimirTool {
                             }
                         })
                     }
+
+                    // 长度探针：schema 声明了 maxLength 就必须真的拦住超长值。
+                    // 同一份探针覆盖所有工具的同名约束（cmd 在 shell / su_shell / job 三处），
+                    // 避免再出现「补了两处漏了第三处」。
+                    val maxLen = (prop["maxLength"] as? JsonPrimitive)?.content?.toIntOrNull()
+                    if (declaredType == "string" && maxLen != null && maxLen <= MAX_PROBE_STRING) {
+                        results.add(assertCase("schema_maxLength:${tool.name}:$key") {
+                            val args = buildProbeArgs(
+                                required,
+                                key,
+                                properties,
+                                buildJsonObject { put(key, "x".repeat(maxLen + 1)) },
+                            ) ?: return@assertCase null
+                            val guardReason = SchemaGuard.check(tool.name, tool.inputSchema(), args)
+                            val reason = tool.validate(args)
+                            if (guardReason.isNullOrBlank() && reason.isNullOrBlank()) {
+                                "SchemaGuard 与 validate() 都接受了超过 maxLength=$maxLen 的 $key"
+                            } else {
+                                null
+                            }
+                        })
+                    }
                 }
             }
 
@@ -330,16 +355,6 @@ object SelfCheckTool : MimirTool {
                 },
             )
             if (reason.isNullOrBlank()) "file write 接受了非法 Base64 的 data_b64" else null
-        })
-
-        results.add(assertCase("content:job:start:cmd_too_long") {
-            val reason = JobTool.validate(
-                buildJsonObject {
-                    put("op", "start")
-                    put("cmd", "x".repeat(65_537))
-                },
-            )
-            if (reason.isNullOrBlank()) "job start 接受了超过上限的 cmd" else null
         })
 
         results.add(assertCase("existence:undo:apply:missing_id") {

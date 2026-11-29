@@ -46,6 +46,7 @@ object ShellTool : MimirTool {
             return "invalid_arguments: cmd 需为字符串（当前为 ${raw::class.simpleName?.lowercase() ?: "其它类型"}）"
         }
         if (raw.content.isBlank()) return "invalid_arguments: 缺少参数 cmd（不能为空）"
+        CmdArgs.lengthError(raw.content)?.let { return it }
         return null
     }
 
@@ -54,7 +55,8 @@ object ShellTool : MimirTool {
         putJsonObject("properties") {
             putJsonObject("cmd") {
                 put("type", "string")
-                put("description", "要执行的 shell 命令")
+                put("description", "要执行的 shell 命令（上限 ${CmdArgs.MAX_CMD_CHARS} 字符）")
+                put("maxLength", CmdArgs.MAX_CMD_CHARS)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")
