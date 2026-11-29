@@ -87,7 +87,9 @@ object JobTool : MimirTool {
             }
             putJsonObject("job_id") {
                 put("type", "string")
-                put("description", "status / kill 必填：start 返回的 job_id")
+                put("description", "status / kill 必填：start 返回的 job_id（1-64 个字母/数字/下划线/连字符）")
+                put("minLength", 1)
+                put("maxLength", 64)
             }
         }
         put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })

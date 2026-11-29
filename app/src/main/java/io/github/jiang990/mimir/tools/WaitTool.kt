@@ -51,6 +51,7 @@ object WaitTool : MimirTool {
                     "等待条件：port:18100（端口进入 LISTEN）、package:com.x.y（包已安装）、" +
                         "log:正则（最近 200 行 logcat 命中）、gateway_alive（网关 accept 线程存活且 10s 内有 accept；" +
                         "由服务端执行，客户端被冻结时无效）")
+                put("minLength", 1)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")

@@ -36,7 +36,8 @@ object AppInfoTool : MimirTool {
         putJsonObject("properties") {
             putJsonObject("package") {
                 put("type", "string")
-                put("description", "包名，如 io.github.jiang990.mimir")
+                put("description", "包名，如 io.github.jiang990.mimir（不能为空）")
+                put("minLength", 1)
             }
         }
         put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("package")) })

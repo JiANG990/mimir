@@ -57,7 +57,8 @@ object DownloadTool : MimirTool {
         putJsonObject("properties") {
             putJsonObject("url") {
                 put("type", "string")
-                put("description", "要下载的完整 http(s) URL（file:// 等协议会被拒绝）")
+                put("description", "要下载的完整 http(s) URL（仅 http/https，file:// 等协议会被拒绝）")
+                put("minLength", 1)
             }
             putJsonObject("path") {
                 put("type", "string")

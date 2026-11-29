@@ -219,7 +219,8 @@ object FileTool : MimirTool {
             }
             putJsonObject("path") {
                 put("type", "string")
-                put("description", "绝对路径")
+                put("description", "绝对路径（必填，不能为空）")
+                put("minLength", 1)
             }
             putJsonObject("data_b64") {
                 put("type", "string")
@@ -238,7 +239,10 @@ object FileTool : MimirTool {
                 put("description", "delete 时允许删除系统关键路径（/system、/boot、/data/adb 等），默认 false；强制执行时返回 code=protected_path_forced")
             }
         }
-        put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
+        put("required", buildJsonArray {
+            add(kotlinx.serialization.json.JsonPrimitive("op"))
+            add(kotlinx.serialization.json.JsonPrimitive("path"))
+        })
     }
 
     private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"

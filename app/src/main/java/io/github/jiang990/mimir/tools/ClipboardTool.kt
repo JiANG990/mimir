@@ -65,7 +65,8 @@ object ClipboardSetTool : MimirTool {
         putJsonObject("properties") {
             putJsonObject("text") {
                 put("type", "string")
-                put("description", "要写入剪贴板的文本（支持中文与表情）")
+                put("description", "要写入剪贴板的文本（支持中文与表情；上限 65536 字符）")
+                put("maxLength", 65_536)
             }
         }
         put("required", kotlinx.serialization.json.buildJsonArray {

@@ -102,7 +102,9 @@ object InputTool : MimirTool {
             }
             putJsonObject("keyevent") {
                 put("type", "integer")
-                put("description", "按键码，如 3=HOME、4=BACK、26=POWER")
+                put("description", "按键码，如 3=HOME、4=BACK、26=POWER（0..65535）")
+                put("minimum", 0)
+                put("maximum", 65_535)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")
