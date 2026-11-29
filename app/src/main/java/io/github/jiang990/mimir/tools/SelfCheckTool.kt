@@ -218,9 +218,11 @@ object SelfCheckTool : MimirTool {
                         results.add(assertCase("schema_type:${tool.name}:$key") {
                             val args = buildProbeArgs(required, key, properties, extra)
                                 ?: return@assertCase null
+                            // 网关层 SchemaGuard 或工具自身的 validate，任一拒绝即视为声明生效
+                            val guardReason = SchemaGuard.check(tool.name, tool.inputSchema(), args)
                             val reason = tool.validate(args)
-                            if (reason.isNullOrBlank()) {
-                                "validate() 接受了 schema 声明为 $declared 的 $key=$badDesc（args=$args）"
+                            if (guardReason.isNullOrBlank() && reason.isNullOrBlank()) {
+                                "SchemaGuard 与 validate() 都接受了 schema 声明为 $declared 的 $key=$badDesc（args=$args）"
                             } else {
                                 null
                             }
@@ -237,9 +239,10 @@ object SelfCheckTool : MimirTool {
                                 properties,
                                 buildJsonObject { put(key, JsonPrimitive(outsider)) },
                             ) ?: return@assertCase null
+                            val guardReason = SchemaGuard.check(tool.name, tool.inputSchema(), args)
                             val reason = tool.validate(args)
-                            if (reason.isNullOrBlank()) {
-                                "validate() 接受了 enum 之外的值 $key=$outsider（允许值：${enumValues.joinToString(",")}）"
+                            if (guardReason.isNullOrBlank() && reason.isNullOrBlank()) {
+                                "SchemaGuard 与 validate() 都接受了 enum 之外的值 $key=$outsider（允许值：${enumValues.joinToString(",")}）"
                             } else {
                                 null
                             }
@@ -253,9 +256,10 @@ object SelfCheckTool : MimirTool {
                     val props = properties ?: return@assertCase null
                     val args = buildProbeArgs(required, requiredKey, props)
                         ?: return@assertCase null
+                    val guardReason = SchemaGuard.check(tool.name, tool.inputSchema(), args)
                     val reason = tool.validate(args)
-                    if (reason.isNullOrBlank()) {
-                        "validate() 接受了缺少 required 参数 $requiredKey 的 args=$args"
+                    if (guardReason.isNullOrBlank() && reason.isNullOrBlank()) {
+                        "SchemaGuard 与 validate() 都接受了缺少 required 参数 $requiredKey 的 args=$args"
                     } else {
                         null
                     }
