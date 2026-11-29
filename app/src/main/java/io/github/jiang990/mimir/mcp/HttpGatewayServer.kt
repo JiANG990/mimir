@@ -622,8 +622,12 @@ class HttpGatewayServer(
 
     /** @return 距离窗口内最早一次请求过期还有多少毫秒（1..窗口长度），无记录时按整个窗口算 */
     private fun retryAfterMsFor(ip: String, now: Long): Long = synchronized(attemptTimes) {
-        val oldest = attemptTimes[ip]?.firstOrNull() ?: return RATE_WINDOW_MS
-        (oldest + RATE_WINDOW_MS - now).coerceIn(1L, RATE_WINDOW_MS)
+        val oldest = attemptTimes[ip]?.firstOrNull()
+        if (oldest == null) {
+            RATE_WINDOW_MS
+        } else {
+            (oldest + RATE_WINDOW_MS - now).coerceIn(1L, RATE_WINDOW_MS)
+        }
     }
 
     private fun respond(
