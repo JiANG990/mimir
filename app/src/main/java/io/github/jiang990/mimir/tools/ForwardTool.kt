@@ -33,7 +33,61 @@ object ForwardTool : MimirTool {
     override fun validate(args: JsonObject): String? {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（list|add|remove）"
-        if (op !in setOf("list","add","remove")) return "op 非法：$op（可选 list|add|remove）"
+        if (op !in setOf("list", "add", "remove")) return "op 非法：$op（可选 list|add|remove）"
+        val local = args.stringOrNull("local")?.trim()
+        val remote = args.stringOrNull("remote")?.trim()
+        when (op) {
+            "list" -> {
+                val extra = args.keys - "op"
+                if (extra.isNotEmpty()) return "op=list 不接受额外参数：${extra.joinToString()}"
+            }
+
+            "add" -> {
+                if (local.isNullOrBlank()) return "op=add 需要参数 local"
+                parsePort(local) ?: return "local 端口非法：$local（应为 1–65535）"
+                if (remote.isNullOrBlank()) return "op=add 需要参数 remote"
+                validateRemote(remote)?.let { return it }
+            }
+
+            "remove" -> {
+                if (local.isNullOrBlank()) return "op=remove 需要参数 local"
+                parsePort(local) ?: return "local 端口非法：$local（应为 1–65535）"
+            }
+        }
+        return null
+    }
+
+    private fun parsePort(text: String): Int? = text.toIntOrNull()?.takeIf { it in 1..65535 }
+
+    /**
+     * remote 既可能是 adb 规格（tcp:8080 / tcp:host:8080 / localabstract:name 等），
+     * 也可能是裸的 host:port / port；这里按实际写法分别校验，不把合法用法拦死。
+     */
+    private fun validateRemote(remote: String): String? {
+        val knownSpecs = setOf("tcp", "udp", "localabstract", "localreserved", "localfilesystem", "jdwp")
+        val prefix = remote.substringBefore(':', missingDelimiterValue = "").lowercase()
+        if (prefix in knownSpecs) {
+            val rest = remote.substringAfter(':', missingDelimiterValue = "")
+            if (rest.isBlank()) return "remote 非法：$remote（应为 $prefix:<值>）"
+            if (prefix == "tcp" || prefix == "udp") {
+                val portText = rest.substringAfterLast(':')
+                if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 1–65535）"
+                if (rest.contains(':') && rest.substringBeforeLast(':').isBlank()) {
+                    return "remote host 不能为空：$remote"
+                }
+            }
+            return null
+        }
+        if (remote.contains(':')) {
+            val host = remote.substringBeforeLast(':')
+            val portText = remote.substringAfterLast(':')
+            if (host.isBlank()) return "remote host 不能为空：$remote"
+            if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 1–65535）"
+            return null
+        }
+        if (parsePort(remote) == null) {
+            return "remote 非法：$remote（应为 host:port / tcp:port 等，端口 1–65535）"
+        }
         return null
     }
 

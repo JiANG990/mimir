@@ -50,6 +50,13 @@ object SuShellTool : MimirTool {
         put("required", buildJsonArray { add(JsonPrimitive("cmd")) })
     }
 
+    /** 发令牌之前先拒绝空命令：这是风险最高的工具，不能把空 cmd 送进审批。 */
+    override fun validate(args: JsonObject): String? {
+        val cmd = args.stringOrNull("cmd")
+        if (cmd.isNullOrBlank()) return "缺少参数 cmd（不能为空）"
+        return null
+    }
+
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
         if (ctx.backend.level != Level.ROOT || Cap.ROOT_SHELL !in ctx.backend.capabilities()) {
             return ToolResult.error("su_shell 仅 Root 后端可用，当前后端为 ${ctx.backend.level.label}")

@@ -31,8 +31,11 @@ object UndoTool : MimirTool {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
             ?: return "缺少参数 op（list|apply）"
         if (op !in setOf("list", "apply")) return "op 非法：$op（可选 list|apply）"
-        if (op == "apply" && args.stringOrNull("undo_id").isNullOrBlank()) {
-            return "op=apply 需要参数 undo_id"
+        if (op == "apply") {
+            val id = args.stringOrNull("undo_id")?.trim()
+            if (id.isNullOrBlank()) return "op=apply 需要参数 undo_id"
+            // UndoStore 生成格式：yyyyMMdd-HHmmss-<自增序号>
+            if (!UNDO_ID_REGEX.matches(id)) return "undo_id 格式非法：$id（应为 YYYYMMDD-HHMMSS-N）"
         }
         return null
     }
@@ -54,6 +57,8 @@ object UndoTool : MimirTool {
         }
         put("required", buildJsonArray { add(JsonPrimitive("op")) })
     }
+
+    private val UNDO_ID_REGEX = Regex("^\\d{8}-\\d{6}-\\d{1,6}$")
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val op = args.stringOrNull("op")?.trim()?.lowercase()

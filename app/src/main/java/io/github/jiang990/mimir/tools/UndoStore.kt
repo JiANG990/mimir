@@ -57,6 +57,17 @@ object UndoStore {
 
     private fun root(ctx: ToolContext): File = File(ctx.appContext.cacheDir, "undo").apply { mkdirs() }
 
+    /**
+     * 安全解析快照目录：id 必须符合 `yyyyMMdd-HHmmss-<序号>`，且 canonical 路径必须仍在
+     * undo 根目录下（防 `../../` 路径穿越读出任意 meta.json）。
+     */
+    private fun snapshotDir(ctx: ToolContext, id: String): File? {
+        if (!UNDO_ID_REGEX.matches(id)) return null
+        val base = root(ctx).canonicalFile
+        val dir = File(base, id).canonicalFile
+        return dir.takeIf { it.parentFile == base }
+    }
+
     private fun newId(): String {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         return "$stamp-${seq.incrementAndGet()}"
@@ -373,8 +384,9 @@ object UndoStore {
     /** 执行失败时丢弃预留的快照，避免 undo list 被失败操作污染。 */
     fun discard(ctx: ToolContext, snapshot: Snapshot) {
         val id = snapshot.undoId ?: return
+        val dir = snapshotDir(ctx, id) ?: return
         try {
-            File(root(ctx), id).deleteRecursively()
+            dir.deleteRecursively()
         } catch (t: Throwable) {
             // 清理失败不影响主流程
         }
@@ -402,9 +414,10 @@ object UndoStore {
 
     /** 执行撤销；返回 null 表示成功，否则返回失败原因。 */
     suspend fun apply(ctx: ToolContext, undoId: String): String? {
+        if (!UNDO_ID_REGEX.matches(undoId)) return "undo_id 格式非法：$undoId"
         val meta = readMeta(ctx, undoId) ?: return "undo_id 不存在或已过期：$undoId"
         if (now() - meta.createdAt > TTL_MS) return "undo_id 已过期（保留 ${TTL_MS / 3_600_000} 小时）"
-        val dir = File(root(ctx), meta.id)
+        val dir = snapshotDir(ctx, meta.id) ?: return "undo_id 格式非法：${meta.id}"
         return when (meta.kind) {
             "file_new" -> {
                 // 必须走特权通道：撤销删除若用应用身份，就会出现「写得进去、删不掉」
@@ -442,9 +455,12 @@ object UndoStore {
 
     // ---- 存取 ----
 
+    private val UNDO_ID_REGEX = Regex("^\\d{8}-\\d{6}-\\d{1,6}$")
+
     private fun now(): Long = System.currentTimeMillis()
 
     private fun writeMeta(ctx: ToolContext, meta: Meta) {
+        if (!UNDO_ID_REGEX.matches(meta.id)) return
         try {
             val dir = File(root(ctx), meta.id).apply { mkdirs() }
             File(dir, "meta.json").writeText(
@@ -466,7 +482,8 @@ object UndoStore {
     }
 
     private fun readMeta(ctx: ToolContext, id: String): Meta? {
-        val file = File(File(root(ctx), id), "meta.json")
+        val dir = snapshotDir(ctx, id) ?: return null
+        val file = File(dir, "meta.json")
         if (!file.exists()) return null
         return try {
             val obj = kotlinx.serialization.json.Json.parseToJsonElement(file.readText()).jsonObject

@@ -60,7 +60,11 @@ object ApprovalPolicy {
             "clipboard_set" -> "覆盖剪贴板内容"
             "download" -> null
             "screen" -> null
-            "forward" -> if (op == "list" || op == null) null else "端口转发操作 $op"
+            "forward" -> if (op == "list" || op == null) null else {
+                val local = args.stringOrNull("local").orEmpty()
+                val remote = args.stringOrNull("remote").orEmpty()
+                if (remote.isBlank()) "端口转发操作 $op：local=$local" else "端口转发操作 $op：local=$local remote=$remote"
+            }
             "mcp_apps" -> null
             "crash", "perf", "activity", "net", "wait", "env", "app_info", "ui", "logcat", "diagnose" -> null
             else -> if (tool.risk == RiskLevel.DANGEROUS) "高危操作 ${tool.name}" else null
