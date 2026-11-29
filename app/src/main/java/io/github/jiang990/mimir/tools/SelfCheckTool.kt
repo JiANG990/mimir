@@ -5,6 +5,7 @@ import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -27,6 +28,8 @@ import kotlinx.serialization.json.putJsonObject
  * 5. 受保护路径：`file` 对 `/system`、`/boot`、`/data/adb`、`/` 的 `delete`（不带 force）
  *    必须在 `validate()` 阶段被拒；
  * 6. 必填组合：`settings` 的非法 ns / 空 key、`job` 的缺 cmd / 非法 job_id 必须在 `validate()` 阶段被拒。
+ * 7. schema 声明生效：`properties` 里声明了 `type`/`enum` 的键喂违反声明的值、`required` 里的键逐个删掉，
+ *    必须被 `validate()` 拒绝（type/enum/required 三类分别记为 `schema_type` / `schema_enum` / `schema_required`）。
  *
  * 全部断言只走 [MimirTool.validate] 与纯数据检查，**从不调用 [MimirTool.call]**，因此零副作用。
  * 拿不到 [ToolRegistry] 单例时，用公开构造函数重建一份目录（只读其 `catalog`）；
@@ -176,6 +179,90 @@ object SelfCheckTool : MimirTool {
             })
         }
 
+        // 断言 7：schema 声明必须真的生效（类型 / 枚举 / required）
+        //
+        // 六个轮次里重复出现的同一类缺陷：inputSchema() 声明了 type/enum/required，
+        // 实现却没校验，缺参或类型错照样签发令牌。这里把声明逐条变成可执行断言：
+        // 对每个声明了 type 的键喂一个违反类型的值，对每个 enum 键喂一个枚举外的值，
+        // 对每个 required 键构造一份删掉它的 args（其余 required 键用安全占位值）。只调
+        // validate()，不调 call()，零副作用。
+        tools.forEach { tool ->
+            val schema = try {
+                tool.inputSchema()
+            } catch (t: Throwable) {
+                null
+            }
+            val properties = schema?.get("properties") as? JsonObject
+            val required = (schema?.get("required") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                .orEmpty()
+
+            if (properties != null) {
+                properties.forEach { (key, value) ->
+                    val prop = value as? JsonObject ?: return@forEach
+                    val declaredType = (prop["type"] as? JsonPrimitive)?.content
+                    val enumValues = (prop["enum"] as? JsonArray)
+                        ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                        .orEmpty()
+
+                    // 类型探针：其余 required 键填安全占位值，只让被测键违反声明。
+                    val typeCase = when (declaredType) {
+                        "string" -> Triple(buildJsonObject { put(key, 123) }, "string", "整数 123")
+                        "integer" -> Triple(buildJsonObject { put(key, "abc") }, "integer", "字符串 \"abc\"")
+                        "number" -> Triple(buildJsonObject { put(key, "abc") }, "number", "字符串 \"abc\"")
+                        "boolean" -> Triple(buildJsonObject { put(key, "yes") }, "boolean", "字符串 \"yes\"")
+                        else -> null
+                    }
+                    if (typeCase != null) {
+                        val (extra, declared, badDesc) = typeCase
+                        results.add(assertCase("schema_type:${tool.name}:$key") {
+                            val args = buildProbeArgs(required, key, properties, extra)
+                                ?: return@assertCase null
+                            val reason = tool.validate(args)
+                            if (reason.isNullOrBlank()) {
+                                "validate() 接受了 schema 声明为 $declared 的 $key=$badDesc（args=$args）"
+                            } else {
+                                null
+                            }
+                        })
+                    }
+
+                    if (enumValues.isNotEmpty()) {
+                        results.add(assertCase("schema_enum:${tool.name}:$key") {
+                            val outsider = "__selfcheck_not_in_enum__"
+                            if (outsider in enumValues) return@assertCase null
+                            val args = buildProbeArgs(
+                                required,
+                                key,
+                                properties,
+                                buildJsonObject { put(key, JsonPrimitive(outsider)) },
+                            ) ?: return@assertCase null
+                            val reason = tool.validate(args)
+                            if (reason.isNullOrBlank()) {
+                                "validate() 接受了 enum 之外的值 $key=$outsider（允许值：${enumValues.joinToString(",")}）"
+                            } else {
+                                null
+                            }
+                        })
+                    }
+                }
+            }
+
+            required.forEach { requiredKey ->
+                results.add(assertCase("schema_required:${tool.name}:$requiredKey") {
+                    val props = properties ?: return@assertCase null
+                    val args = buildProbeArgs(required, requiredKey, props)
+                        ?: return@assertCase null
+                    val reason = tool.validate(args)
+                    if (reason.isNullOrBlank()) {
+                        "validate() 接受了缺少 required 参数 $requiredKey 的 args=$args"
+                    } else {
+                        null
+                    }
+                })
+            }
+        }
+
         val total = results.size
         val failed = results.count { !it.ok }
         val passed = total - failed
@@ -254,6 +341,46 @@ object SelfCheckTool : MimirTool {
             }
         }
         return if (problems.isEmpty()) null else problems.joinToString("; ")
+    }
+
+    /**
+     * 构造「除 [omit] 外所有 required 键都合法」的参数集，用于断言 7。
+     *
+     * 占位值只求能过 schema 类型检查：string→"selfcheck"、integer→1、number→1.5、
+     * boolean→true、array→[]、object→{}；声明了 enum 的键优先用枚举里的第一个值。
+     * 返回 null 表示构造不出来（属性不是对象或缺类型），该条断言直接跳过。
+     */
+    private fun buildProbeArgs(
+        requiredKeys: List<String>,
+        omit: String?,
+        properties: JsonObject,
+        overrides: JsonObject = buildJsonObject { },
+    ): JsonObject? {
+        val values = linkedMapOf<String, JsonElement>()
+        for (key in requiredKeys) {
+            if (key == omit) continue
+            val prop = properties[key] as? JsonObject ?: return null
+            values[key] = sampleValue(prop) ?: return null
+        }
+        // 被测键的违规值最后写入，确保它覆盖占位值。
+        overrides.forEach { (key, value) -> values[key] = value }
+        return buildJsonObject { values.forEach { (key, value) -> put(key, value) } }
+    }
+
+    private fun sampleValue(prop: JsonObject): JsonElement? {
+        val enumValues = prop["enum"] as? JsonArray
+        if (enumValues != null && enumValues.isNotEmpty()) {
+            return enumValues.firstOrNull() as? JsonPrimitive
+        }
+        return when ((prop["type"] as? JsonPrimitive)?.content) {
+            "string" -> JsonPrimitive("selfcheck")
+            "integer" -> JsonPrimitive(1)
+            "number" -> JsonPrimitive(1.5)
+            "boolean" -> JsonPrimitive(true)
+            "array" -> buildJsonArray { }
+            "object" -> buildJsonObject { }
+            else -> null
+        }
     }
 
     // ---- 工具目录 ----
