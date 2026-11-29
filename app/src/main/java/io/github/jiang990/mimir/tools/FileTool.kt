@@ -51,6 +51,20 @@ object FileTool : MimirTool {
     )
 
     /**
+     * 已知挂载根：只用来识别「规范化后仍不在任何挂载点下」的畸形路径。
+     *
+     * `/system\x` 这类路径 app 自身无法 stat，旧逻辑会跳过存在性检查直接签发批准令牌，
+     * 于是出现 `approval_required` + `preview.exists:false` 的自相矛盾结果。
+     */
+    private val KNOWN_MOUNT_ROOTS = listOf(
+        "/system", "/system_ext", "/system_root", "/data", "/sdcard", "/storage",
+        "/vendor", "/vendor_dlkm", "/product", "/odm", "/odm_dlkm", "/apex",
+        "/boot", "/proc", "/dev", "/mnt", "/sys", "/etc", "/init", "/init.rc",
+        "/acct", "/cache", "/config", "/linkerconfig", "/metadata", "/oem",
+        "/persist", "/postinstall", "/root", "/tmp",
+    )
+
+    /**
      * 只保护自身的挂载根：删它本身要 `force:true`，但它下面的用户数据不继承保护。
      *
      * 为什么不能整树保护：`/sdcard` 下的 `Download`、`DCIM`、截图都是用户文件，
@@ -146,6 +160,12 @@ object FileTool : MimirTool {
             return "invalid_arguments: 路径含控制字符（禁止 NUL/换行/制表符等）：${path.map { if (it < ' ' || it == '\u007F') "\\u%04x".format(it.code) else it.toString() }.joinToString("")}"
         }
         val normalized = normalizePath(path)
+        // 反斜杠不是 Android 路径分隔符。若规范化后连已知挂载根都不匹配，说明这是畸形路径：
+        // 这种路径 app 无法 stat，跳过存在性检查直接签令牌就会得到
+        // `approval_required` 且 `preview.exists:false` 的矛盾结果，因此直接拒绝。
+        if (normalized.contains('\\') && !hasKnownMountRoot(normalized)) {
+            return "invalid_arguments: 路径不属于任何已知挂载点，疑似非法路径：$path"
+        }
         if (op == "delete") {
             // 必须在签发批准令牌之前拦下：否则审阅者会先收到一条「删除 /system」的申请，
             // 批准后才被 call() 拒绝，受保护路径的承诺就失效了。
@@ -172,6 +192,12 @@ object FileTool : MimirTool {
         }
         return null
     }
+
+    /** 规范化后的路径是否落在某个已知挂载根（或其子路径）下。 */
+    private fun hasKnownMountRoot(normalized: String): Boolean =
+        normalized == "/" || KNOWN_MOUNT_ROOTS.any { root ->
+            normalized == root || normalized.startsWith("$root/")
+        }
 
     /** app 自身 uid 能 stat 的挂载根：只有这些位置适合在令牌前做存在性判定。 */
     private fun isAppReadableRoot(normalized: String): Boolean =

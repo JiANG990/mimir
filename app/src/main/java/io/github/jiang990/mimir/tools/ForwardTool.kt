@@ -4,6 +4,7 @@ import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import io.github.jiang990.mimir.privilege.Level
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -34,8 +35,6 @@ object ForwardTool : MimirTool {
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（list|add|remove）"
         if (op !in setOf("list", "add", "remove")) return "op 非法：$op（可选 list|add|remove）"
-        val local = args.stringOrNull("local")?.trim()
-        val remote = args.stringOrNull("remote")?.trim()
         when (op) {
             "list" -> {
                 val extra = args.keys - "op"
@@ -43,19 +42,79 @@ object ForwardTool : MimirTool {
             }
 
             "add" -> {
-                if (local.isNullOrBlank()) return "op=add 需要参数 local"
-                parsePort(local) ?: return "local 端口非法：$local（应为 1–65535）"
-                if (remote.isNullOrBlank()) return "op=add 需要参数 remote"
+                when (val localArg = readPortArg(args, "local")) {
+                    is PortArg.Missing -> return "op=add 需要参数 local"
+                    is PortArg.WrongType -> return wrongTypeMessage("local", localArg)
+                    is PortArg.Invalid -> return "local 端口需在 0..65535（当前 ${localArg.raw}）"
+                    is PortArg.Ok -> Unit
+                }
+                if ("remote" !in args) return "op=add 需要参数 remote"
+                val remoteElement = args["remote"]
+                val remotePrimitive = remoteElement as? JsonPrimitive
+                if (remotePrimitive == null || !remotePrimitive.isString) {
+                    return wrongTypeMessage(
+                        "remote",
+                        PortArg.WrongType(
+                            kind = remotePrimitive?.let { primitiveKind(it) } ?: "复合值",
+                            raw = remotePrimitive?.content ?: remoteElement?.toString().orEmpty(),
+                        ),
+                        expectInteger = false,
+                    )
+                }
+                val remote = remotePrimitive.content.trim()
+                if (remote.isEmpty()) return "remote 不能为空（应为 tcp:<端口> / host:port 等）"
                 validateRemote(remote)?.let { return it }
             }
 
             "remove" -> {
-                if (local.isNullOrBlank()) return "op=remove 需要参数 local"
-                parsePort(local) ?: return "local 端口非法：$local（应为 1–65535）"
+                when (val localArg = readPortArg(args, "local")) {
+                    is PortArg.Missing -> return "op=remove 需要参数 local"
+                    is PortArg.WrongType -> return wrongTypeMessage("local", localArg)
+                    is PortArg.Invalid -> return "local 端口需在 0..65535（当前 ${localArg.raw}）"
+                    is PortArg.Ok -> Unit
+                }
             }
         }
         return null
     }
+
+    /** 端口参数校验结果：区分「键不存在」「类型不对」「值域不对」，避免把类型错误报成参数缺失。 */
+    private sealed class PortArg {
+        object Missing : PortArg()
+        class WrongType(val kind: String, val raw: String) : PortArg()
+        class Invalid(val raw: String) : PortArg()
+        class Ok(val port: Int) : PortArg()
+    }
+
+    /** 先看键是否存在，再要求「字符串整数」，最后校验 0..65535（0 = 自动分配）。 */
+    private fun readPortArg(args: JsonObject, key: String): PortArg {
+        val element = args[key] ?: return PortArg.Missing
+        val primitive = element as? JsonPrimitive
+            ?: return PortArg.WrongType("复合值", element.toString())
+        if (!primitive.isString) {
+            return PortArg.WrongType(primitiveKind(primitive), primitive.content)
+        }
+        val raw = primitive.content.trim()
+        val port = raw.toIntOrNull()
+        if (port == null || port !in PORT_RANGE) return PortArg.Invalid(raw)
+        return PortArg.Ok(port)
+    }
+
+    private fun primitiveKind(primitive: JsonPrimitive): String {
+        if (primitive.isString) return "字符串"
+        return when (primitive.content.lowercase()) {
+            "true", "false" -> "布尔值"
+            "null" -> "null"
+            else -> "数字"
+        }
+    }
+
+    private fun wrongTypeMessage(key: String, arg: PortArg.WrongType, expectInteger: Boolean = true): String =
+        if (expectInteger) {
+            "$key 需为字符串整数（当前为${arg.kind} ${arg.raw}）；端口 ${PORT_RANGE.first}..${PORT_RANGE.last} 需以字符串传入"
+        } else {
+            "$key 需为字符串（当前为${arg.kind} ${arg.raw}）"
+        }
 
     /**
      * remote 既可能是 adb 规格（tcp:8080 / tcp:host:8080 / localabstract:name 等），
@@ -69,7 +128,7 @@ object ForwardTool : MimirTool {
             if (rest.isBlank()) return "remote 非法：$remote（应为 $prefix:<值>）"
             if (prefix == "tcp" || prefix == "udp") {
                 val portText = rest.substringAfterLast(':')
-                if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 1–65535）"
+                if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 0..65535，tcp:0 表示自动分配）"
                 if (rest.contains(':') && rest.substringBeforeLast(':').isBlank()) {
                     return "remote host 不能为空：$remote"
                 }
@@ -80,11 +139,11 @@ object ForwardTool : MimirTool {
             val host = remote.substringBeforeLast(':')
             val portText = remote.substringAfterLast(':')
             if (host.isBlank()) return "remote host 不能为空：$remote"
-            if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 1–65535）"
+            if (parsePort(portText) == null) return "remote 端口非法：$remote（应为 0..65535，tcp:0 表示自动分配）"
             return null
         }
         if (parsePort(remote) == null) {
-            return "remote 非法：$remote（应为 host:port / tcp:port 等，端口 1–65535）"
+            return "remote 非法：$remote（应为 host:port / tcp:port 等，端口 0..65535）"
         }
         return null
     }
@@ -103,11 +162,11 @@ object ForwardTool : MimirTool {
             }
             putJsonObject("local") {
                 put("type", "string")
-                put("description", "本地端口（如 8080）；list 时只显示该端口，add/remove 时用于标识规则")
+                put("description", "本地端口，字符串整数 0..65535（0 = 自动分配；请传字符串，如 \"8080\"）")
             }
             putJsonObject("remote") {
                 put("type", "string")
-                put("description", "远端地址（如 tcp:8080 或 localabstract:xxx）；仅 add 使用")
+                put("description", "远端地址字符串（如 tcp:8080、tcp:0、host:port、localabstract:xxx）；仅 add 使用")
             }
         }
         put("required", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("op")) })
@@ -220,6 +279,9 @@ object ForwardTool : MimirTool {
         return Listener(port, address, protocol, uid)
     }
 
+    /** 端口合法区间：0 在 adb forward 里表示自动分配。 */
+    private val PORT_RANGE = 0..65535
+
     private fun hexToIpv4(hex: String): String {
         val value = hex.toLongOrNull(16) ?: return hex
         // /proc 里是小端序：每 8 bit 按字面顺序还原。
@@ -250,7 +312,7 @@ object ForwardTool : MimirTool {
      */
     private fun parsePort(text: String): Int? {
         val trimmed = text.trim()
-        trimmed.toIntOrNull()?.let { return it.takeIf { port -> port in 1..65535 } }
-        return Regex("(\\d{1,5})").find(trimmed)?.value?.toIntOrNull()?.takeIf { it in 1..65535 }
+        trimmed.toIntOrNull()?.let { return it.takeIf { port -> port in PORT_RANGE } }
+        return Regex("(\\d{1,5})").find(trimmed)?.value?.toIntOrNull()?.takeIf { it in PORT_RANGE }
     }
 }
