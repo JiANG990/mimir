@@ -50,7 +50,9 @@ import io.github.jiang990.mimir.privilege.ShizukuState
 import io.github.jiang990.mimir.service.GatewayService
 import io.github.jiang990.mimir.security.IpWhitelist
 import io.github.jiang990.mimir.state.GatewayState
+import io.github.jiang990.mimir.update.UpdateCheckException
 import io.github.jiang990.mimir.update.UpdateChecker
+import io.github.jiang990.mimir.update.UpdateFailure
 import io.github.jiang990.mimir.update.UpdateInfo
 import io.github.jiang990.mimir.update.UpdateInstaller
 import java.io.File
@@ -324,7 +326,9 @@ fun StatusScreen() {
                                     val info = UpdateChecker.check(BuildConfig.VERSION_CODE)
                                     if (info == null) UpdateUiState.NoUpdate else UpdateUiState.Available(info)
                                 } catch (t: Throwable) {
-                                    UpdateUiState.Failed(t.message ?: t.javaClass.simpleName)
+                                    // 只暴露可枚举原因，不把含 host/IP 的底层异常原样展示给用户
+                                    val failure = (t as? UpdateCheckException)?.failure ?: UpdateFailure.UNKNOWN
+                                    UpdateUiState.Failed(failure)
                                 }
                             }
                         }) { Text("检查更新") }
@@ -364,7 +368,7 @@ fun StatusScreen() {
                                     }
                                     updateState = UpdateUiState.Downloaded(state.info, file)
                                 } catch (t: Throwable) {
-                                    updateState = UpdateUiState.Failed(t.message ?: t.javaClass.simpleName)
+                                    updateState = UpdateUiState.Failed(UpdateFailure.DOWNLOAD)
                                 }
                             }
                         }) { Text("下载并安装") }
@@ -411,11 +415,17 @@ fun StatusScreen() {
 
                     is UpdateUiState.Failed -> {
                         Text(
-                            text = "检查失败：${state.reason}",
+                            text = updateFailureText(state.failure),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
-                        TextButton(onClick = { updateState = UpdateUiState.Idle }) { Text("重试") }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(onClick = { updateState = UpdateUiState.Idle }) { Text("重试") }
+                            OutlinedButton(onClick = { openManualDownload(context) }) { Text("手动下载") }
+                        }
                     }
                 }
             }
@@ -462,7 +472,37 @@ private sealed interface UpdateUiState {
     data class Downloading(val info: UpdateInfo, val progress: Float) : UpdateUiState
     data class Downloaded(val info: UpdateInfo, val file: File) : UpdateUiState
     data class InstallBlocked(val info: UpdateInfo, val file: File) : UpdateUiState
-    data class Failed(val reason: String) : UpdateUiState
+    data class Failed(val failure: UpdateFailure) : UpdateUiState
+}
+
+/** 手动下载兜底地址：GitHub Releases 的 latest 页，由浏览器负责下载/安装。 */
+private const val MANUAL_DOWNLOAD_URL = "https://github.com/JiANG990/mimir/releases/latest"
+
+/** 失败原因 → 用户可操作的文案（不展示底层异常、IP、host）。 */
+private fun updateFailureText(failure: UpdateFailure): String = when (failure) {
+    UpdateFailure.FAKE_IP ->
+        "检查更新失败：手机代理返回了 Fake-IP（198.18.0.0/15），但没有接管本应用的流量。" +
+            "请关闭代理后重试，或点「手动下载」用浏览器下载。"
+    UpdateFailure.NETWORK ->
+        "检查更新失败：无法连接 GitHub。请检查网络或代理设置后重试，或点「手动下载」。"
+    UpdateFailure.HTTP ->
+        "检查更新失败：GitHub 接口暂时不可用（可能触发了匿名访问限流），请稍后重试或点「手动下载」。"
+    UpdateFailure.PARSE ->
+        "检查更新失败：GitHub 返回的数据无法解析，请稍后重试或点「手动下载」。"
+    UpdateFailure.NO_APK ->
+        "最新版本没有可安装的 APK 资产，请稍后重试或点「手动下载」。"
+    UpdateFailure.DOWNLOAD ->
+        "下载安装包失败：请检查网络后重试，或点「手动下载」用浏览器下载。"
+    UpdateFailure.UNKNOWN ->
+        "检查更新失败：请稍后重试，或点「手动下载」用浏览器下载。"
+}
+
+/** 用系统浏览器打开 Releases 页面；失败时给一条短提示，不影响页面其它操作。 */
+private fun openManualDownload(context: android.content.Context) {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(MANUAL_DOWNLOAD_URL))
+    runCatching { context.startActivity(intent) }.onFailure {
+        Toast.makeText(context, "没有可打开浏览器的应用", Toast.LENGTH_SHORT).show()
+    }
 }
 
 /** release notes 只取前几行非空内容，避免把整段更新日志塞进状态页。 */

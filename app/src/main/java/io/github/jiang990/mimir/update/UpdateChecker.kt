@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 
 /**
@@ -30,6 +31,36 @@ data class UpdateInfo(
     val publishedAt: String,
 )
 
+/** 检查更新的失败原因：UI 按枚举给出可操作文案，不直接展示底层异常。 */
+enum class UpdateFailure {
+    /** DNS 被代理接管，解析到 198.18.0.0/15 的 Fake-IP，但代理没有接管本应用流量 */
+    FAKE_IP,
+
+    /** 普通网络不可达（无网络、DNS、TLS、超时） */
+    NETWORK,
+
+    /** GitHub 接口返回非 200（含匿名访问被限流的 403） */
+    HTTP,
+
+    /** 响应不是预期的 JSON 结构 */
+    PARSE,
+
+    /** 最新 Release 没有 APK 资产 */
+    NO_APK,
+
+    /** 下载安装包失败（供 UI 归类，不在检查阶段抛出） */
+    DOWNLOAD,
+
+    /** 其它未归类错误 */
+    UNKNOWN,
+}
+
+/** 带可枚举原因的检查更新异常；[message] 是脱敏后的固定文案，不含 IP/host/URL。 */
+class UpdateCheckException(
+    val failure: UpdateFailure,
+    message: String,
+) : IOException(message)
+
 /**
  * 从 GitHub Releases 检查更新。
  *
@@ -41,6 +72,12 @@ object UpdateChecker {
     private const val RELEASES_URL = "https://api.github.com/repos/JiANG990/mimir/releases?per_page=10"
     private const val TIMEOUT_MS = 10_000
     private const val USER_AGENT = "mimir-android-updater"
+    private const val HOST = "api.github.com"
+
+    private const val FAKE_IP_MESSAGE =
+        "DNS 解析到了代理的 Fake-IP（198.18.0.0/15），但代理没有接管本应用的流量；请关闭代理后重试，或用浏览器手动下载"
+    private const val NETWORK_MESSAGE = "无法连接 GitHub，请检查网络或代理设置后重试"
+    private const val PARSE_MESSAGE = "GitHub 返回的数据无法解析，请稍后重试或用浏览器手动下载"
 
     /** 显式 versionCode 的匹配式，例如正文里的 `versionCode: 67`。 */
     private val VERSION_CODE_PATTERN = Regex("(?i)version[ _-]?code\\s*[:=]?\\s*(\\d+)")
@@ -67,7 +104,7 @@ object UpdateChecker {
 
         val (semver, tag, release) = latest
         val asset = findApkAsset(release)
-            ?: throw IOException("最新 Release $tag 没有 APK 资产，无法更新")
+            ?: throw UpdateCheckException(UpdateFailure.NO_APK, "最新版本没有可安装的 APK 资产，请稍后重试或用浏览器手动下载")
 
         val body = release.optString("body")
         val explicitCode = parseExplicitVersionCode(release.optString("name"), body)
@@ -87,8 +124,9 @@ object UpdateChecker {
         } else {
             // 兜底：Release 没写 versionCode，用语义版本和当前 App 的 versionName 比
             val current = parseSemVer(BuildConfig.VERSION_NAME)
-                ?: throw IOException(
-                    "无法比较版本：Release 未提供 versionCode，且当前版本名 ${BuildConfig.VERSION_NAME} 不是语义版本",
+                ?: throw UpdateCheckException(
+                    UpdateFailure.UNKNOWN,
+                    "无法比较版本：Release 未提供 versionCode，且当前版本不是语义版本",
                 )
             semver > current
         }
@@ -105,35 +143,48 @@ object UpdateChecker {
             instanceFollowRedirects = true
         }
         try {
-            val status = connection.responseCode
+            val status = try {
+                connection.responseCode
+            } catch (e: IOException) {
+                // 连接层失败：先确认 DNS 是否被代理替换成 Fake-IP，再归为普通网络失败
+                val failure = if (resolvedToFakeIp()) UpdateFailure.FAKE_IP else UpdateFailure.NETWORK
+                val message = if (failure == UpdateFailure.FAKE_IP) FAKE_IP_MESSAGE else NETWORK_MESSAGE
+                throw UpdateCheckException(failure, message)
+            }
             if (status != HttpURLConnection.HTTP_OK) {
-                val hint = when (status) {
-                    HttpURLConnection.HTTP_FORBIDDEN -> "（匿名调用可能触发了 GitHub API 限流）"
-                    HttpURLConnection.HTTP_NOT_FOUND -> "（仓库或 Release 不存在）"
-                    else -> ""
-                }
-                val detail = runCatching {
-                    connection.errorStream?.bufferedReader()?.use { it.readText() }?.take(300)
-                }.getOrNull().orEmpty()
-                throw IOException(
-                    "GitHub Releases 请求失败：HTTP $status$hint" +
-                        if (detail.isNotBlank()) "，$detail" else "",
+                val hint = if (status == HttpURLConnection.HTTP_FORBIDDEN) "（匿名访问可能触发限流）" else ""
+                throw UpdateCheckException(
+                    UpdateFailure.HTTP,
+                    "GitHub 接口返回 HTTP $status$hint，请稍后重试或用浏览器手动下载",
                 )
             }
-            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            val body = try {
+                connection.inputStream.bufferedReader().use { it.readText() }
+            } catch (e: IOException) {
+                throw UpdateCheckException(UpdateFailure.NETWORK, NETWORK_MESSAGE)
+            }
             val array = try {
                 JSONArray(body)
             } catch (t: Throwable) {
-                throw IOException("解析 GitHub Releases 响应失败：${t.message ?: t.javaClass.simpleName}", t)
+                throw UpdateCheckException(UpdateFailure.PARSE, PARSE_MESSAGE)
             }
             return (0 until array.length()).mapNotNull { array.optJSONObject(it) }
-        } catch (e: IOException) {
-            throw e
-        } catch (t: Throwable) {
-            throw IOException("请求 GitHub Releases 失败：${t.message ?: t.javaClass.simpleName}", t)
         } finally {
             connection.disconnect()
         }
+    }
+
+    /** 解析当前系统 DNS 结果里是否出现 Clash 的 Fake-IP 段 198.18.0.0/15。 */
+    private fun resolvedToFakeIp(): Boolean = try {
+        InetAddress.getAllByName(HOST).any { address ->
+            val bytes = address.address
+            if (bytes.size != 4) return@any false
+            val first = bytes[0].toInt() and 0xFF
+            val second = bytes[1].toInt() and 0xFF
+            first == 198 && (second == 18 || second == 19)
+        }
+    } catch (t: Throwable) {
+        false
     }
 
     private fun findApkAsset(release: JSONObject): JSONObject? {
