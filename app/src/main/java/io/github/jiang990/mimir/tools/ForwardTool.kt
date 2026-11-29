@@ -206,47 +206,52 @@ object ForwardTool : MimirTool {
      */
     fun preview(args: JsonObject): JsonObject? {
         val op = args.stringOrNull("op")?.trim()?.lowercase() ?: return null
-        val localPort = args.stringOrNull("local")?.let { parsePort(it) }
+        if (op != "add" && op != "remove") return null
+        // 端口可能以字符串或数字到达（不同客户端习惯不同），预览不能因为类型就退化成 null：
+        // 上一轮正是这样让「对局域网开放」的卡片丢了结构化字段。
+        val localPort = (args["local"] as? JsonPrimitive)?.content?.let { parsePort(it) }
+            ?: return null
         return when (op) {
             "add" -> {
-                if (localPort == null) return null
-                val remoteSpec = args.stringOrNull("remote") ?: return null
-                val body = remoteSpec.removePrefix("tcp:")
+                val remoteRaw = args.stringOrNull("remote")?.trim().orEmpty()
+                val body = remoteRaw.removePrefix("tcp:")
                 val colon = body.lastIndexOf(':')
-                if (colon <= 0 || colon == body.lastIndex) return null
-                val host = body.substring(0, colon).trim().trim('[', ']')
-                val remotePort = parsePort(body.substring(colon + 1)) ?: return null
+                val host = if (colon > 0) body.substring(0, colon).trim().trim('[', ']') else ""
+                val remotePort = if (colon > 0) parsePort(body.substring(colon + 1)) else null
                 val allowLan = args.booleanOrNull("allow_lan") ?: false
                 buildJsonObject {
                     put("operation", "新增端口转发")
                     put("local", localPort.toString())
-                    put("remote", "$host:$remotePort")
-                    put("bind", if (allowLan) "0.0.0.0" else "127.0.0.1")
+                    if (host.isNotEmpty() && remotePort != null) {
+                        put("remote", "$host:$remotePort")
+                    } else {
+                        // 解析不了也照样给出预览：宁可显示原文，也不让安全字段消失
+                        put("remote", remoteRaw)
+                        put("remote_parsed", false)
+                    }
+                    put("listen_address", if (allowLan) "0.0.0.0" else "127.0.0.1")
+                    put("scope", if (allowLan) "lan" else "loopback")
                     put("allow_lan", allowLan)
                     if (allowLan) {
-                        put("warning", "监听 0.0.0.0：同网段设备都能访问该端口")
+                        put("warning", "监听 0.0.0.0：同网段任意主机都能访问该端口，转发目标可能被未授权设备使用")
                     }
                 }
             }
-
-            "remove" -> {
-                if (localPort == null) return null
+            else -> {
                 val entry = forwards[localPort]
                 buildJsonObject {
                     put("operation", "删除端口转发")
                     put("local", localPort.toString())
+                    put("scope", "loopback")
+                    put("registered", entry != null)
                     if (entry != null) {
                         put("remote", "${entry.remoteHost}:${entry.remotePort}")
-                        put("bind", entry.bindAddress)
+                        put("listen_address", entry.bindAddress)
                         put("allow_lan", entry.bindAddress == "0.0.0.0")
                         if (entry.pid != null) put("pid", entry.pid) else put("pid", JsonNull)
-                    } else {
-                        put("registered", false)
                     }
                 }
             }
-
-            else -> null
         }
     }
 

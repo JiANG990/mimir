@@ -251,6 +251,22 @@ class ToolRegistry(
             val confirm = args.stringOrNull("confirm")
             if (confirm.isNullOrBlank()) {
                 val preflightCtx = approvalCtx
+                // 删一个本来就不存在的东西没有任何可批准的动作：签令牌会让「批准」
+                // 这件事贬值。幂等语义由 file delete 自己返回 delete_noop。
+                if (tool.name == "file" && args.stringOrNull("op")?.trim()?.lowercase() == "delete") {
+                    val target = args.stringOrNull("path").orEmpty()
+                    if (target.isNotBlank() && !PrivilegedFs.exists(preflightCtx, target)) {
+                        return ToolResult.error(
+                            buildJsonObject {
+                                put("code", "delete_noop")
+                                put("tool", "file")
+                                put("path", target)
+                                put("deleted", false)
+                                put("note", "路径不存在，没有可删除的内容，未签发批准令牌")
+                            }.toString(),
+                        )
+                    }
+                }
                 // 顺序必须是「状态预检 → 发令牌」：令牌只是 arguments 的摘要，同一组参数
                 // 恒等；若先 issue，撤销点前提已失效也会拿到一张 approval_required 卡片。
                 UndoStore.preflight(preflightCtx, tool, args)?.let { return ToolResult.error(it) }

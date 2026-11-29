@@ -28,8 +28,15 @@ object ApprovalBinding {
     /** 响应体预算：审批卡片超过这个大小就无法被审阅者完整读取。 */
     const val MAX_RESPONSE_BYTES = 256 * 1024
 
-    /** 回显里不出现完整内容、只给摘要的字段。 */
-    private val DIGESTED_FIELDS = setOf("data_b64")
+    /**
+     * 回显里不出现完整内容、只给摘要的字段。
+     *
+     * `cmd` / `su_shell` / `job` 的命令行，`clipboard_set` 的剪贴板内容——这些是
+     * 密钥泄漏最集中的位置（`export API_KEY=`、`Authorization: Bearer`、`mysql -p`）。
+     * 命令保留 40 字符预览以便审阅者认出这是什么操作，剪贴板内容一律只给摘要。
+     */
+    private val DIGESTED_FIELDS = setOf("data_b64", "cmd", "text")
+    private const val PREVIEW_CHARS = 40
 
     /** 用于回显的参数镜像：`data_b64` → `data_len` / `data_sha256`。 */
     fun sanitized(args: JsonObject): JsonObject = buildJsonObject {
@@ -41,6 +48,21 @@ object ApprovalBinding {
             val raw = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: run {
                 put("${key}_len", JsonPrimitive(0))
                 put("${key}_sha256", JsonPrimitive(sha256Hex(ByteArray(0))))
+                return@forEach
+            }
+            if (key == "cmd") {
+                put("cmd_len", JsonPrimitive(raw.length))
+                put("cmd_sha256", JsonPrimitive(sha256Hex(raw.toByteArray())))
+                put(
+                    "cmd_preview",
+                    JsonPrimitive(if (raw.length > PREVIEW_CHARS) raw.take(PREVIEW_CHARS) + "…" else raw),
+                )
+                return@forEach
+            }
+            if (key == "text") {
+                put("text_len", JsonPrimitive(raw.length))
+                put("text_sha256", JsonPrimitive(sha256Hex(raw.toByteArray())))
+                put("text_preview", JsonPrimitive("（内容不回显）"))
                 return@forEach
             }
             val bytes = try {

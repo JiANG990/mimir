@@ -51,7 +51,7 @@ object ApprovalPolicy {
             "input" -> "注入输入事件（${op ?: "tap"}）"
             "monkey" -> "对 ${args.stringOrNull("package").orEmpty()} 随机点击，可能触发付费/删除等不可逆操作"
             "job" -> when (op) {
-                "start" -> "启动后台命令：${args.stringOrNull("cmd").orEmpty()}"
+                "start" -> "启动后台命令（命令原文只做摘要，见 arguments）"
                 "kill" -> "终止后台任务 ${args.stringOrNull("job_id").orEmpty()}"
                 else -> null
             }

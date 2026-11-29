@@ -426,8 +426,8 @@ object SelfCheckTool : MimirTool {
             val size = mirror.toString().toByteArray().size
             when {
                 mirror.containsKey("data_b64") -> "审批回显里仍带完整 data_b64"
-                !mirror.containsKey("data_len") || !mirror.containsKey("data_sha256") ->
-                    "审批回显缺少 data_len/data_sha256"
+                !mirror.containsKey("data_b64_len") || !mirror.containsKey("data_b64_sha256") ->
+                    "审批回显缺少 data_b64_len/data_b64_sha256（字段名必须与实现一致）"
                 size > 4096 -> "审批回显镜像仍有 $size 字节（应 <= 4096）"
                 ApprovalBinding.MAX_RESPONSE_BYTES != 256 * 1024 ->
                     "响应体上限不是 256KiB：${ApprovalBinding.MAX_RESPONSE_BYTES}"
@@ -435,8 +435,10 @@ object SelfCheckTool : MimirTool {
             }
         })
 
-        results.add(assertCase("approval:force:coverage") {
+        // 结果里必须能读到「覆盖了哪几个入口」，否则全绿也只是"大概测过"
+        val forceCheck = run {
             val missing = mutableListOf<String>()
+            val forceOwners = mutableListOf<String>()
             var checked = 0
             writeEntries.forEach { (toolName, ops) ->
                 val tool = tools.firstOrNull { it.name == toolName } ?: return@forEach
@@ -449,18 +451,22 @@ object SelfCheckTool : MimirTool {
                         put("force", true)
                     }
                     checked++
-                    if (tool.forcedPath(args).isNullOrBlank()) {
-                        missing.add(if (op == "*") toolName else "$toolName.$op")
-                    }
+                    val owner = if (op == "*") toolName else "$toolName.$op"
+                    forceOwners.add(owner)
+                    if (tool.forcedPath(args).isNullOrBlank()) missing.add(owner)
                 }
             }
+            val detail = "覆盖 ${forceOwners.size} 个 force 入口（${forceOwners.joinToString(",")}）" +
+                " × 1 个受保护探针 = $checked 条断言"
             when {
                 missing.isNotEmpty() ->
-                    "以下写入入口声明了 force，但 forcedPath() 没有识别出强制放行：$missing"
-                checked == 0 -> "没有任何写入入口声明 force 参数（强制语义无法审计）"
-                else -> null
+                    CheckResult("approval:force:coverage", false, "以下入口声明了 force 但 forcedPath() 未识别强制放行：$missing")
+                checked == 0 ->
+                    CheckResult("approval:force:coverage", false, "没有任何写入入口声明 force 参数（强制语义无法审计）")
+                else -> CheckResult("approval:force:coverage", true, detail)
             }
-        })
+        }
+        results.add(forceCheck)
 
         results.add(assertCase("content:file:write:bad_base64") {
             val reason = FileTool.validate(
