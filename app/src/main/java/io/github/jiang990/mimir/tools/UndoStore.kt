@@ -573,7 +573,7 @@ object UndoStore {
                 if (!PrivilegedFs.exists(ctx, path)) {
                     mismatch("目标文件已不存在，撤销点前提不成立", "exists", "missing")
                 } else {
-                    sizeMismatch(meta, path)
+                    sizeMismatch(ctx, meta, path)
                 }
             }
             "file_backup" -> when (meta.op) {
@@ -588,7 +588,7 @@ object UndoStore {
                     if (!PrivilegedFs.exists(ctx, path)) {
                         mismatch("目标文件已不存在，撤销点前提不成立", "exists", "missing")
                     } else {
-                        sizeMismatch(meta, path)
+                        sizeMismatch(ctx, meta, path)
                     }
                 }
             }
@@ -610,7 +610,7 @@ object UndoStore {
         }
     }
 
-    private suspend fun sizeMismatch(meta: Meta, path: String): ApplyResult? {
+    private suspend fun sizeMismatch(ctx: ToolContext, meta: Meta, path: String): ApplyResult? {
         val expectedSize = meta.extra["new_size"]?.jsonPrimitive?.content?.toLongOrNull() ?: return null
         if (expectedSize < 0) return null
         val actualSize = PrivilegedFs.size(ctx, path)
