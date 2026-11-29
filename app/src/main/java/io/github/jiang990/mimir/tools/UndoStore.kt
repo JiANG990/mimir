@@ -505,7 +505,37 @@ object UndoStore {
         }
 
     /**
-     * 执行撤销。error 为 null 表示成功；状态不符返回 code=undo_state_mismatch
+     * 令牌签发前的状态预检：只处理 `undo` 的 `op=apply`。
+     *
+     * 返回非 null 表示必须直接拒绝、不签发批准令牌；null = 可以继续走审批。
+     * 必须放在 `ApprovalGate.issue` 之前：令牌对 arguments 做摘要，同一组参数恒等，
+     * 放在 issue 之后的状态检查永远不会影响「发不发令牌」。
+     *
+     * 格式错误 / 不存在 / 已执行 / 已过期仍由 validate() 负责（那几步无需读设备状态）；
+     * 这里只补第四态：撤销点前提与当前设备状态不符。
+     */
+    suspend fun preflight(ctx: ToolContext, tool: MimirTool, args: JsonObject): String? {
+        if (tool.name != "undo") return null
+        if (args.stringOrNull("op")?.trim()?.lowercase() != "apply") return null
+        val id = args.stringOrNull("undo_id")?.trim() ?: return null
+        if (!UNDO_ID_REGEX.matches(id)) return null
+        val meta = readMeta(ctx, id) ?: return null
+        if (meta.applied) return null
+        if (now() - meta.createdAt > TTL_MS) return null
+        val stale = stateMismatch(ctx, meta) ?: return null
+        return buildJsonObject {
+            put("code", "undo_stale")
+            put("tool", "undo")
+            put("undo_id", id)
+            put("error", "撤销点前提已失效：${stale.error ?: "当前状态与记录不符"}")
+            stale.expected?.let { put("expected", it) }
+            stale.actual?.let { put("actual", it) }
+            put("note", "未签发批准令牌；撤销点保留，未消耗")
+        }.toString()
+    }
+
+    /**
+     * 执行撤销。error 为 null 表示成功；状态不符返回 code=undo_stale
      * 与 expected/actual（不执行、不写 applied，撤销点仍可留待人工处理）。
      *
      * 判定顺序与 validate() 一致：格式 → 不存在 → 已执行 → 已过期 → 状态不符。
@@ -561,7 +591,7 @@ object UndoStore {
     }
 
     /**
-     * 比对当前实际状态与撤销点的前提；不符返回 undo_state_mismatch。
+     * 比对当前实际状态与撤销点的前提；不符返回 undo_stale。
      *
      * pkg 类比对「操作后应有的状态」：disable 的撤销点要求包当前仍处于 disabled，
      * 否则说明撤销点与设备状态已经脱节。file 类用「存在性 + size」做内容比对。
@@ -623,7 +653,7 @@ object UndoStore {
     }
 
     private fun mismatch(message: String, expected: String, actual: String): ApplyResult =
-        ApplyResult(error = message, code = "undo_state_mismatch", expected = expected, actual = actual)
+        ApplyResult(error = message, code = "undo_stale", expected = expected, actual = actual)
 
     // ---- 存取 ----
 

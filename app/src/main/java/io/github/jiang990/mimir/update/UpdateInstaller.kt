@@ -1,0 +1,130 @@
+package io.github.jiang990.mimir.update
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.core.content.FileProvider
+import io.github.jiang990.mimir.MimirApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * 下载 APK 并拉起系统安装器。
+ *
+ * 下载走应用私有缓存 `cacheDir/update/`，该目录是 FileProvider 唯一暴露的子目录；
+ * 先写 `.part`，大小校验通过后再原子重命名，任何失败都会清掉残留文件。
+ */
+object UpdateInstaller {
+
+    private const val TIMEOUT_MS = 10_000
+    private const val AUTHORITY_SUFFIX = ".update"
+    private const val MIME_APK = "application/vnd.android.package-archive"
+    private const val USER_AGENT = "mimir-android-updater"
+    private const val BUFFER_SIZE = 64 * 1024
+
+    /**
+     * 下载 [info] 指向的 APK。
+     *
+     * @param onProgress 0..1 的进度回调；在 IO 线程触发
+     * @return 下载完成的 APK 文件
+     * @throws IOException 网络失败、大小校验失败、落盘失败
+     */
+    suspend fun download(info: UpdateInfo, onProgress: (Float) -> Unit): File = withContext(Dispatchers.IO) {
+        if (info.apkUrl.isBlank()) throw IOException("更新包下载地址为空")
+
+        val cacheRoot = MimirApp.instance.cacheDir
+        val updateDir = File(cacheRoot, "update")
+        if (!updateDir.exists() && !updateDir.mkdirs()) {
+            throw IOException("无法创建更新缓存目录：${updateDir.absolutePath}")
+        }
+        val target = File(updateDir, "mimir-${info.versionCode}.apk")
+        val part = File(updateDir, target.name + ".part")
+        if (part.exists()) part.delete()
+
+        val connection = (URL(info.apkUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("Accept", "application/octet-stream")
+            instanceFollowRedirects = true
+        }
+
+        try {
+            val status = connection.responseCode
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw IOException("下载 APK 失败：HTTP $status")
+            }
+
+            val expected = info.apkSizeBytes
+            val contentLength = connection.contentLengthLong
+            if (expected > 0 && contentLength > 0 && contentLength != expected) {
+                throw IOException("APK 大小校验失败：服务端声明 $contentLength 字节，Release 记录 $expected 字节")
+            }
+
+            var copied = 0L
+            connection.inputStream.use { input ->
+                part.outputStream().use { output ->
+                    val buffer = ByteArray(BUFFER_SIZE)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        copied += read
+                        if (expected > 0) {
+                            onProgress((copied.toFloat() / expected).coerceIn(0f, 1f))
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (expected > 0 && copied != expected) {
+                throw IOException("APK 大小校验失败：期望 $expected 字节，实际下载 $copied 字节")
+            }
+            if (target.exists() && !target.delete()) {
+                throw IOException("无法覆盖旧的更新包：${target.absolutePath}")
+            }
+            if (!part.renameTo(target)) {
+                throw IOException("更新包重命名失败：${part.absolutePath}")
+            }
+            onProgress(1f)
+            target
+        } catch (e: IOException) {
+            throw e
+        } catch (t: Throwable) {
+            throw IOException("下载 APK 失败：${t.message ?: t.javaClass.simpleName}", t)
+        } finally {
+            connection.disconnect()
+            if (part.exists()) part.delete()
+        }
+    }
+
+    /**
+     * 用 FileProvider 把 [apk] 交给系统安装器。
+     *
+     * @return false 表示没有「安装未知来源应用」权限、文件不存在或系统没有可处理的应用；
+     *         UI 应据 false 引导用户去设置页授权，而不是静默失败。
+     */
+    fun install(context: Context, apk: File): Boolean {
+        if (!apk.isFile || apk.length() <= 0L) return false
+        // minSdk 26，canRequestPackageInstalls 从 Android 8 起可用
+        if (!context.packageManager.canRequestPackageInstalls()) return false
+        return try {
+            val uri: Uri = FileProvider.getUriForFile(context, context.packageName + AUTHORITY_SUFFIX, apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, MIME_APK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (t: Throwable) {
+            false
+        }
+    }
+}

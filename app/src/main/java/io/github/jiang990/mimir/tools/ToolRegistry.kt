@@ -209,9 +209,13 @@ class ToolRegistry(
             val fingerprint = ApprovalGate.fingerprint(tool.name, args)
             val confirm = args.stringOrNull("confirm")
             if (confirm.isNullOrBlank()) {
+                val preflightCtx = ToolContext(appContext, backend, shellRunner)
+                // 顺序必须是「状态预检 → 发令牌」：令牌只是 arguments 的摘要，同一组参数
+                // 恒等；若先 issue，撤销点前提已失效也会拿到一张 approval_required 卡片。
+                UndoStore.preflight(preflightCtx, tool, args)?.let { return ToolResult.error(it) }
                 val token = ApprovalGate.issue(tool.name, fingerprint, action)
                 // 预检：把「会改什么」和「能不能回滚」一起交给审阅者
-                val preview = UndoStore.preview(ToolContext(appContext, backend, shellRunner), tool, args)
+                val preview = UndoStore.preview(preflightCtx, tool, args)
                 val payload = buildJsonObject {
                     put("code", "approval_required")
                     put("tool", tool.name)

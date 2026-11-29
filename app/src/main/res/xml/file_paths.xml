@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  只暴露 cacheDir 下的 update/ 子目录：系统安装器拿到的 content:// URI 只能读这里，
+  不要把整个 cacheDir 或 filesDir 交给 FileProvider。
+-->
+<paths>
+    <cache-path name="update" path="update/" />
+</paths>

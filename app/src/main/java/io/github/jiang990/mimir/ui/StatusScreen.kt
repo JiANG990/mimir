@@ -18,6 +18,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -39,6 +40,7 @@ import io.github.jiang990.mimir.settings.GatewaySettings
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Collections
+import io.github.jiang990.mimir.BuildConfig
 import io.github.jiang990.mimir.MimirApp
 import io.github.jiang990.mimir.privilege.BackendManager
 import io.github.jiang990.mimir.privilege.BackendMode
@@ -48,6 +50,10 @@ import io.github.jiang990.mimir.privilege.ShizukuState
 import io.github.jiang990.mimir.service.GatewayService
 import io.github.jiang990.mimir.security.IpWhitelist
 import io.github.jiang990.mimir.state.GatewayState
+import io.github.jiang990.mimir.update.UpdateChecker
+import io.github.jiang990.mimir.update.UpdateInfo
+import io.github.jiang990.mimir.update.UpdateInstaller
+import java.io.File
 import kotlinx.coroutines.launch
 
 /**
@@ -81,6 +87,9 @@ fun StatusScreen() {
 
     // 电池优化豁免状态；从系统设置返回后点「刷新」重查
     val powerManager = remember { context.getSystemService(PowerManager::class.java) }
+    // 更新检查状态机：Idle → Checking → Available/NoUpdate/Failed；Available → Downloading → Downloaded → (install)
+    var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+
     var batteryExempt by remember {
         mutableStateOf(
             powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
@@ -296,6 +305,122 @@ fun StatusScreen() {
             }
         }
 
+        // ---- 检查更新 / OTA ----
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("检查更新", style = MaterialTheme.typography.titleMedium)
+                HorizontalDivider()
+                Text(
+                    text = "当前版本 ${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                when (val state = updateState) {
+                    is UpdateUiState.Idle -> {
+                        Button(onClick = {
+                            updateState = UpdateUiState.Checking
+                            scope.launch {
+                                updateState = try {
+                                    val info = UpdateChecker.check(BuildConfig.VERSION_CODE)
+                                    if (info == null) UpdateUiState.NoUpdate else UpdateUiState.Available(info)
+                                } catch (t: Throwable) {
+                                    UpdateUiState.Failed(t.message ?: t.javaClass.simpleName)
+                                }
+                            }
+                        }) { Text("检查更新") }
+                    }
+
+                    is UpdateUiState.Checking -> {
+                        Button(onClick = {}, enabled = false) { Text("检查中…") }
+                    }
+
+                    is UpdateUiState.NoUpdate -> {
+                        Text("已是最新版本", style = MaterialTheme.typography.bodyMedium)
+                        TextButton(onClick = { updateState = UpdateUiState.Idle }) { Text("重新检查") }
+                    }
+
+                    is UpdateUiState.Available -> {
+                        Text(
+                            text = "发现新版本 ${state.info.versionName}（${state.info.versionCode}）",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        val summary = shortNotes(state.info.notes)
+                        if (summary.isNotBlank()) {
+                            Text(
+                                text = summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Button(onClick = {
+                            updateState = UpdateUiState.Downloading(state.info, 0f)
+                            scope.launch {
+                                try {
+                                    val file = UpdateInstaller.download(state.info) { progress ->
+                                        updateState = UpdateUiState.Downloading(
+                                            state.info,
+                                            progress.coerceIn(0f, 1f),
+                                        )
+                                    }
+                                    updateState = UpdateUiState.Downloaded(state.info, file)
+                                } catch (t: Throwable) {
+                                    updateState = UpdateUiState.Failed(t.message ?: t.javaClass.simpleName)
+                                }
+                            }
+                        }) { Text("下载并安装") }
+                    }
+
+                    is UpdateUiState.Downloading -> {
+                        Text(
+                            text = "正在下载 ${(state.progress * 100).toInt()}%",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        LinearProgressIndicator(
+                            progress = { state.progress },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    is UpdateUiState.Downloaded -> {
+                        Text("已下载完成，可以安装", style = MaterialTheme.typography.bodyMedium)
+                        Button(onClick = {
+                            val ok = UpdateInstaller.install(context, state.file)
+                            updateState = if (ok) {
+                                UpdateUiState.Downloaded(state.info, state.file)
+                            } else {
+                                UpdateUiState.InstallBlocked(state.info, state.file)
+                            }
+                        }) { Text("立即安装") }
+                    }
+
+                    is UpdateUiState.InstallBlocked -> {
+                        Text(
+                            text = "需要在系统设置里允许安装未知来源应用",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Button(onClick = {
+                            val ok = UpdateInstaller.install(context, state.file)
+                            updateState = if (ok) {
+                                UpdateUiState.Downloaded(state.info, state.file)
+                            } else {
+                                UpdateUiState.InstallBlocked(state.info, state.file)
+                            }
+                        }) { Text("重试安装") }
+                    }
+
+                    is UpdateUiState.Failed -> {
+                        Text(
+                            text = "检查失败：${state.reason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        TextButton(onClick = { updateState = UpdateUiState.Idle }) { Text("重试") }
+                    }
+                }
+            }
+        }
+
         lastError?.let { message ->
             Text(
                 text = "最近错误：$message",
@@ -304,13 +429,6 @@ fun StatusScreen() {
             )
         }
 
-        if (running && settings.bindLan) {
-            Text(
-                text = "当前按局域网监听，但未探测到本机局域网 IP；请确认已连接 WiFi。",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
         if (backend == "待授权") {
             Text(
                 text = "等待 root 授权，请在弹出的窗口点允许（此状态不是「受限」，授权后会自动升级）。",
@@ -334,6 +452,22 @@ fun StatusScreen() {
         }
     }
 }
+
+/** 更新卡片状态机（UI 层本地状态，不跨页共享）。 */
+private sealed interface UpdateUiState {
+    object Idle : UpdateUiState
+    object Checking : UpdateUiState
+    object NoUpdate : UpdateUiState
+    data class Available(val info: UpdateInfo) : UpdateUiState
+    data class Downloading(val info: UpdateInfo, val progress: Float) : UpdateUiState
+    data class Downloaded(val info: UpdateInfo, val file: File) : UpdateUiState
+    data class InstallBlocked(val info: UpdateInfo, val file: File) : UpdateUiState
+    data class Failed(val reason: String) : UpdateUiState
+}
+
+/** release notes 只取前几行非空内容，避免把整段更新日志塞进状态页。 */
+private fun shortNotes(notes: String): String =
+    notes.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.take(3).joinToString("\n").take(300)
 
 /** Root 实时可用性文案。 */
 private fun rootStateText(state: RootState?): String = when (state) {

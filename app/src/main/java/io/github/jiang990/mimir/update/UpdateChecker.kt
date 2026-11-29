@@ -1,0 +1,181 @@
+package io.github.jiang990.mimir.update
+
+import io.github.jiang990.mimir.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * 一次可用的版本更新信息。
+ *
+ * @param versionName 语义版本（来自 tag，去掉前缀 `v`），例如 `0.10.0`
+ * @param versionCode 优先取 Release 文本里显式写出的 versionCode；没有时由语义版本推导
+ * @param tag 原始 tag，例如 `v0.10.0`
+ * @param notes Release 正文，可能为空
+ * @param apkUrl Release assets 里 APK 的 browser_download_url
+ * @param apkSizeBytes APK 字节数；GitHub 未提供时为 0，下载时跳过大小校验
+ * @param publishedAt 发布时间（ISO 8601 字符串）
+ */
+data class UpdateInfo(
+    val versionName: String,
+    val versionCode: Int,
+    val tag: String,
+    val notes: String,
+    val apkUrl: String,
+    val apkSizeBytes: Long,
+    val publishedAt: String,
+)
+
+/**
+ * 从 GitHub Releases 检查更新。
+ *
+ * 只读、匿名调用，不携带任何凭据；网络或解析失败一律抛 [IOException]，
+ * 绝不把失败静默当成「已是最新」。
+ */
+object UpdateChecker {
+
+    private const val RELEASES_URL = "https://api.github.com/repos/JiANG990/mimir/releases?per_page=10"
+    private const val TIMEOUT_MS = 10_000
+    private const val USER_AGENT = "mimir-android-updater"
+
+    /** 显式 versionCode 的匹配式，例如正文里的 `versionCode: 67`。 */
+    private val VERSION_CODE_PATTERN = Regex("(?i)version[ _-]?code\\s*[:=]?\\s*(\\d+)")
+
+    /** 完整语义版本；容忍 `v` 前缀，不接受 `0.10` 这类缺项写法。 */
+    private val SEMVER_PATTERN = Regex("^[vV]?(\\d+)\\.(\\d+)\\.(\\d+)$")
+
+    /**
+     * @return 比 [currentVersionCode] 更新的版本；没有更新返回 null
+     * @throws IOException 网络失败、HTTP 非 200、响应解析失败、最新 Release 没有 APK 资产
+     */
+    suspend fun check(currentVersionCode: Int): UpdateInfo? = withContext(Dispatchers.IO) {
+        val releases = fetchReleases()
+        // 只考虑已发布（非 draft）且 tag 可解析的 Release，取 tag 数字最大的一条
+        val latest = releases
+            .filterNot { it.optBoolean("draft", false) }
+            .mapNotNull { release ->
+                val tag = release.optString("tag_name").trim()
+                val semver = parseSemVer(tag) ?: return@mapNotNull null
+                Triple(semver, tag, release)
+            }
+            .maxByOrNull { it.first }
+            ?: return@withContext null
+
+        val (semver, tag, release) = latest
+        val asset = findApkAsset(release)
+            ?: throw IOException("最新 Release $tag 没有 APK 资产，无法更新")
+
+        val body = release.optString("body")
+        val explicitCode = parseExplicitVersionCode(release.optString("name"), body)
+        val info = UpdateInfo(
+            versionName = semver.toString(),
+            versionCode = explicitCode ?: semver.toVersionCode(),
+            tag = tag,
+            notes = body,
+            apkUrl = asset.optString("browser_download_url"),
+            apkSizeBytes = asset.optLong("size", 0L).coerceAtLeast(0L),
+            publishedAt = release.optString("published_at"),
+        )
+
+        val newer = if (explicitCode != null) {
+            // Release 里写了真实 versionCode：直接和本机比较
+            info.versionCode > currentVersionCode
+        } else {
+            // 兜底：Release 没写 versionCode，用语义版本和当前 App 的 versionName 比
+            val current = parseSemVer(BuildConfig.VERSION_NAME)
+                ?: throw IOException(
+                    "无法比较版本：Release 未提供 versionCode，且当前版本名 ${BuildConfig.VERSION_NAME} 不是语义版本",
+                )
+            semver > current
+        }
+        if (newer) info else null
+    }
+
+    private fun fetchReleases(): List<JSONObject> {
+        val connection = (URL(RELEASES_URL).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("Accept", "application/vnd.github+json")
+            instanceFollowRedirects = true
+        }
+        try {
+            val status = connection.responseCode
+            if (status != HttpURLConnection.HTTP_OK) {
+                val hint = when (status) {
+                    HttpURLConnection.HTTP_FORBIDDEN -> "（匿名调用可能触发了 GitHub API 限流）"
+                    HttpURLConnection.HTTP_NOT_FOUND -> "（仓库或 Release 不存在）"
+                    else -> ""
+                }
+                val detail = runCatching {
+                    connection.errorStream?.bufferedReader()?.use { it.readText() }?.take(300)
+                }.getOrNull().orEmpty()
+                throw IOException(
+                    "GitHub Releases 请求失败：HTTP $status$hint" +
+                        if (detail.isNotBlank()) "，$detail" else "",
+                )
+            }
+            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            val array = try {
+                JSONArray(body)
+            } catch (t: Throwable) {
+                throw IOException("解析 GitHub Releases 响应失败：${t.message ?: t.javaClass.simpleName}", t)
+            }
+            return (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+        } catch (e: IOException) {
+            throw e
+        } catch (t: Throwable) {
+            throw IOException("请求 GitHub Releases 失败：${t.message ?: t.javaClass.simpleName}", t)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun findApkAsset(release: JSONObject): JSONObject? {
+        val assets = release.optJSONArray("assets") ?: return null
+        for (index in 0 until assets.length()) {
+            val asset = assets.optJSONObject(index) ?: continue
+            val name = asset.optString("name")
+            if (!name.endsWith(".apk", ignoreCase = true)) continue
+            if (asset.optString("browser_download_url").isBlank()) continue
+            return asset
+        }
+        return null
+    }
+
+    private fun parseExplicitVersionCode(name: String, body: String): Int? {
+        for (text in listOf(name, body)) {
+            if (text.isBlank()) continue
+            val match = VERSION_CODE_PATTERN.find(text) ?: continue
+            val code = match.groupValues[1].toIntOrNull() ?: continue
+            if (code > 0) return code
+        }
+        return null
+    }
+
+    private fun parseSemVer(raw: String): SemVer? {
+        val match = SEMVER_PATTERN.find(raw.trim()) ?: return null
+        val major = match.groupValues[1].toIntOrNull() ?: return null
+        val minor = match.groupValues[2].toIntOrNull() ?: return null
+        val patch = match.groupValues[3].toIntOrNull() ?: return null
+        return SemVer(major, minor, patch)
+    }
+
+    private data class SemVer(val major: Int, val minor: Int, val patch: Int) : Comparable<SemVer> {
+        override fun compareTo(other: SemVer): Int {
+            if (major != other.major) return major.compareTo(other.major)
+            if (minor != other.minor) return minor.compareTo(other.minor)
+            return patch.compareTo(other.patch)
+        }
+
+        override fun toString(): String = "$major.$minor.$patch"
+
+        /** 仅在 Release 没写真实 versionCode 时用于展示；比较走语义版本兜底。 */
+        fun toVersionCode(): Int = major * 10_000 + minor * 100 + patch
+    }
+}

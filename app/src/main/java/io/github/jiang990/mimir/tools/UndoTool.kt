@@ -98,7 +98,7 @@ object UndoTool : MimirTool {
                             put("op", "apply")
                             put("undo_id", id)
                             put("applied", false)
-                            // undo_state_mismatch 是本轮新增的第四态：
+                            // undo_stale 是本轮新增的第四态：
                             // 撤销点前提与设备现状不符时拒绝执行，且不消耗撤销点。
                             result.code?.let { put("code", it) }
                             put("error", result.error ?: "撤销失败")

@@ -54,3 +54,24 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      # 发布到 GitHub Release：应用内「检查更新」读的就是这里的 release。
+      # 同一 tag 已存在时改为覆盖上传，避免重复构建报错。
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          TAG="v${VERSION}"
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "releasing $TAG ($CODE) from $APK"
+          NOTES="versionCode: ${CODE}
+          构建自 ${GITHUB_SHA:0:7}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" --title "$TAG" --notes "$NOTES"
+          fi
