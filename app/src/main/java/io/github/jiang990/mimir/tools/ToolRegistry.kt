@@ -129,7 +129,8 @@ class ToolRegistry(
                         put("readOnlyHint", tool.readOnly)
                         put("destructiveHint", tool.destructive)
                         put("idempotentHint", tool.readOnly)
-                        put("openWorldHint", false)
+                        // 联网类工具对外部世界有可观察影响，不能一律 false
+                        put("openWorldHint", io.github.jiang990.mimir.tools.Cap.NET in tool.requiredCaps)
                     }
                 })
             }

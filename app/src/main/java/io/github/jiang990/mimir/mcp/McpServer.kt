@@ -131,6 +131,12 @@ class McpServer(
                 })
             })
             put("isError", result.isError)
+            // 2025-06-18 标准字段：能解析成 JSON 对象的结果同时给出结构化版本，
+            // 客户端不必再从 content[0].text 里解析文本
+            runCatching {
+                val element = kotlinx.serialization.json.Json.parseToJsonElement(result.text)
+                (element as? kotlinx.serialization.json.JsonObject)?.let { put("structuredContent", it) }
+            }
         }
     }
 
@@ -188,7 +194,9 @@ class McpServer(
             put(
                 "how_it_works",
                 "需要批准的操作第一次调用不会执行，返回 code=approval_required 与 action/arguments/approval_token；" +
-                    "外部 AI 审阅后带 confirm:\"<approval_token>\" 且参数完全一致地再调一次才执行。令牌 5 分钟过期、用一次即失效。",
+                    "外部 AI 审阅后带 confirm:\"<approval_token>\" 且参数完全一致地再调一次才执行。令牌 5 分钟过期、用一次即失效。" +
+                "注意：审批令牌是服务端的防误触/防参数漂移机制，不是「人类已批准」的协议保证——" +
+                "任何能调用本服务的客户端都可以自行带 confirm 完成自批准。需要人类在环时，由客户端自身对高风险操作加人工确认。",
             )
             putJsonObject("always_allowed") {
                 put("note", "只读查询，直接执行")
