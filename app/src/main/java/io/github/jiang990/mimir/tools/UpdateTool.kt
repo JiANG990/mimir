@@ -301,8 +301,21 @@ object UpdateTool : MimirTool {
                 }.toString(),
             )
 
-        // 验签前置：签名与当前安装版本不一致的包一律拒绝，系统安装器路径同样适用
         val artifact = UpdateArtifact.infoFor(ctx.appContext, apk)
+        // 同版本重装没有意义，却会得到一张「完整可信」的安装卡片：先拦掉
+        if (artifact.versionCode in 1..BuildConfig.VERSION_CODE.toLong()) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "already_latest")
+                    put("path", apk.absolutePath)
+                    put("cached_version_code", artifact.versionCode)
+                    put("installed_version_code", BuildConfig.VERSION_CODE)
+                    put("error", "缓存里的安装包不高于当前已安装版本，重装没有意义")
+                    put("hint", "先执行 op=check 确认有新版，再执行 op=download 下载")
+                }.toString(),
+            )
+        }
+        // 验签前置：签名与当前安装版本不一致的包一律拒绝，系统安装器路径同样适用
         if (!artifact.signerMatchesInstalled) {
             return ToolResult.error(
                 buildJsonObject {

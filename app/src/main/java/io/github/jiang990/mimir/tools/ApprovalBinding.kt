@@ -36,7 +36,13 @@ object ApprovalBinding {
      * 命令保留 40 字符预览以便审阅者认出这是什么操作，剪贴板内容一律只给摘要。
      */
     private val DIGESTED_FIELDS = setOf("data_b64", "cmd", "text")
-    private const val PREVIEW_CHARS = 40
+
+    /**
+     * 预览政策由这里唯一决定：一律只给长度与哈希。
+     * 之前 `cmd` 保留 40 字符预览，结果 `export K=s3cr3t9` 整段落在 `cmd_preview` 上——
+     * 「短内容可能夹带密钥」这件事上不存在安全的分档，所以不再分档。
+     */
+    private const val PREVIEW_TEXT = "（内容不回显）"
 
     /** 用于回显的参数镜像：`data_b64` → `data_len` / `data_sha256`。 */
     fun sanitized(args: JsonObject): JsonObject = buildJsonObject {
@@ -50,19 +56,10 @@ object ApprovalBinding {
                 put("${key}_sha256", JsonPrimitive(sha256Hex(ByteArray(0))))
                 return@forEach
             }
-            if (key == "cmd") {
-                put("cmd_len", JsonPrimitive(raw.length))
-                put("cmd_sha256", JsonPrimitive(sha256Hex(raw.toByteArray())))
-                put(
-                    "cmd_preview",
-                    JsonPrimitive(if (raw.length > PREVIEW_CHARS) raw.take(PREVIEW_CHARS) + "…" else raw),
-                )
-                return@forEach
-            }
-            if (key == "text") {
-                put("text_len", JsonPrimitive(raw.length))
-                put("text_sha256", JsonPrimitive(sha256Hex(raw.toByteArray())))
-                put("text_preview", JsonPrimitive("（内容不回显）"))
+            if (key == "cmd" || key == "text") {
+                put("${key}_len", JsonPrimitive(raw.length))
+                put("${key}_sha256", JsonPrimitive(sha256Hex(raw.toByteArray())))
+                put("${key}_preview", JsonPrimitive(PREVIEW_TEXT))
                 return@forEach
             }
             val bytes = try {

@@ -258,7 +258,9 @@ object UndoStore {
                 }
                 "shell", "su_shell" -> buildJsonObject {
                     put("operation", "执行任意 shell 命令（无快照能力）")
-                    put("cmd", args.stringOrNull("cmd").orEmpty())
+                    // 命令原文属于审批回显，走 ApprovalBinding 的同一套摘要政策
+                    put("cmd_len", JsonPrimitive(args.stringOrNull("cmd")?.length ?: 0))
+                    put("cmd_preview", JsonPrimitive("（内容不回显）"))
                     put("reversible", false)
                     put("rollback_limitation", "任意命令可能删除/写入/清空任意数据，无法预先快照，执行后不可回滚")
                 }
@@ -300,7 +302,9 @@ object UndoStore {
                 }
                 "job" -> buildJsonObject {
                     put("operation", "后台任务 $op")
-                    put("cmd", args.stringOrNull("cmd").orEmpty())
+                    // 命令原文属于审批回显，走 ApprovalBinding 的同一套摘要政策
+                    put("cmd_len", JsonPrimitive(args.stringOrNull("cmd")?.length ?: 0))
+                    put("cmd_preview", JsonPrimitive("（内容不回显）"))
                     put("reversible", false)
                     put("rollback_limitation", "已启动的命令无法回滚其副作用；kill 只能终止进程")
                 }
