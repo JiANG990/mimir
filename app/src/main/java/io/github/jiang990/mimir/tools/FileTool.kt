@@ -37,6 +37,9 @@ object FileTool : MimirTool {
 
     private const val MAX_READ_BYTES = 1024 * 1024
     private const val MAX_LIST = 2000
+
+    /** offset 上限：超过它就一定越界，越界与「读不到」必须由调用方通过 offset 回显自行判断。 */
+    private const val MAX_OFFSET = 9_007_199_254_740_991L
     /** 写入上限与读取上限一致：1 MiB（Base64 解码后）。 */
     private const val MAX_WRITE_BYTES = MAX_READ_BYTES
     /** 1 MiB 字节按 Base64 展开后的最大字符数（含补齐）。 */
@@ -91,9 +94,19 @@ object FileTool : MimirTool {
             // 以前是 coerce 静默夹取：limit=0 会变成 1 字节、limit=5000000 会截成 1 MiB，
             // 调用方拿到的数据与字面参数不符却没有任何信号。改成显式拒绝并给出正确用法。
             // offset 超过文件尾不在此列：那是分页读到末尾的正常终止，返回空内容。
-            val offset = args.intOrNull("offset")
-            if (offset != null && offset < 0) {
-                return "invalid_arguments: 参数 offset 需 >= 0（当前 $offset）；分页请从 0 开始"
+            // 以前 intOrNull 溢出会得到 null，再被当成 0：请求第 1e12 字节却拿到第 0 字节。
+            // 现在「传了 offset 但解析不了」一律拒绝，不再静默回退。
+            if (args.containsKey("offset")) {
+                val raw = (args["offset"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                val offset = raw?.toLongOrNull()
+                    ?: return "invalid_arguments: offset 需为整数（0..$MAX_OFFSET），" +
+                        "当前值无法解析：${raw ?: "null"}；分页请从 0 开始"
+                if (offset < 0) {
+                    return "invalid_arguments: 参数 offset 需 >= 0（当前 $offset）；分页请从 0 开始"
+                }
+                if (offset > MAX_OFFSET) {
+                    return "invalid_arguments: 参数 offset 需 <= $MAX_OFFSET（当前 $offset）"
+                }
             }
             val limit = args.intOrNull("limit")
             if (limit != null && limit < 1) {
@@ -176,6 +189,7 @@ object FileTool : MimirTool {
             }
             putJsonObject("offset") {
                 put("type", "integer")
+                put("maximum", MAX_OFFSET)
                 put("minimum", 0)
                 put("description", "read 起始字节，默认 0；超过文件长度时返回空内容而非报错")
                 put("x-error-hint", "分页请从 0 开始，按 limit 递增")
@@ -189,7 +203,11 @@ object FileTool : MimirTool {
             }
             putJsonObject("force") {
                 put("type", "boolean")
-                put("description", "delete 时允许删除系统关键路径（/system、/boot、/data/adb 等），默认 false；强制执行时返回 code=protected_path_forced")
+                put(
+                    "description",
+                    "write 与 delete 都生效：显式允许写入或删除系统关键路径（/system、/boot、/data/adb 等），默认 false。" +
+                        "带 force 的调用仍需审批，卡片会标 forced:true；批准执行成功后结果带 code=protected_path_forced",
+                )
             }
         }
         put("required", buildJsonArray {
@@ -277,7 +295,8 @@ object FileTool : MimirTool {
 
     private suspend fun read(ctx: ToolContext, path: String, args: JsonObject): ToolResult {
         val identity = whoami(ctx)
-        val offset = (args.intOrNull("offset") ?: 0).coerceAtLeast(0)
+        val offset = ((args["offset"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L)
+            .coerceIn(0L, MAX_OFFSET)
         val limit = (args.intOrNull("limit") ?: MAX_READ_BYTES).coerceIn(1, MAX_READ_BYTES)
 
         val st = ctx.shell.run("stat -c '%s|%F' ${quote(path)} 2>&1", 8_000)
@@ -294,7 +313,7 @@ object FileTool : MimirTool {
             )
         }
         val total = stParts.getOrNull(0)?.toLongOrNull() ?: 0L
-        val start = if (total > 0) minOf(offset.toLong(), total) else offset.toLong()
+        val start = if (total > 0) minOf(offset, total) else offset
 
         // 不依赖 st_size 的流式读取：procfs/sysfs 的 st_size 恒为 0，旧实现用
         // min(limit, total - start) 算出 want=0，/proc/version 这类文件会被静默读空。
@@ -322,6 +341,11 @@ object FileTool : MimirTool {
             buildJsonObject {
                 put("path", path)
                 put("offset", start)
+            // 请求越界时把「你要的位置」也带回去：否则调用方只看到 offset 被夹到文件尾，分不清是读完了还是越界
+            if (offset > start) {
+                put("offset_requested", offset)
+                put("offset_out_of_range", true)
+            }
                 put("bytes_total", bytesTotal)
                 put("data_b64", b64)
                 put("truncated", truncated)
@@ -358,11 +382,16 @@ object FileTool : MimirTool {
                 }.toString(),
             )
         }
+        val forcedWrite = PathPolicy.isProtected(PathPolicy.normalize(path)) && forceRequested(args)
         return ToolResult.ok(
             buildJsonObject {
                 put("path", path)
                 put("bytes", bytes.size)
                 put("identity", identity)
+                if (forcedWrite) {
+                    put("code", "protected_path_forced")
+                    put("note", "目标是系统关键路径，本次由调用方显式传 force:true 强制写入")
+                }
             }.toString(),
         )
     }

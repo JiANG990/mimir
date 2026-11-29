@@ -398,6 +398,34 @@ object SelfCheckTool : MimirTool {
         // 每个声明了 force 的写入入口上都被识别出来。三条都从目录/策略表枚举，
         // 不点名工具，新工具接进来自动被覆盖。
         // update 的 download 必须「能下但不签发令牌」：否则「先核哈希再决定装」这条路第一步就断了
+        // 数值型分页/标识参数必须有上界：缺 maximum 的字段，服务端对越界值只能静默夹取，
+        // 调用方拿到的结果与请求不符却没有任何信号（offset 曾经就是这么回退到 0 的）。
+        // 按字段语义枚举，换工具名也照样覆盖。
+        val boundedNames = setOf("offset", "pid", "limit")
+        val unbounded = mutableListOf<String>()
+        val boundedSeen = mutableListOf<String>()
+        tools.forEach { tool ->
+            val props = tool.inputSchema()["properties"] as? JsonObject ?: return@forEach
+            props.forEach { (fieldName, def) ->
+                val obj = def as? JsonObject ?: return@forEach
+                if (obj["type"]?.toString()?.trim('"') != "integer") return@forEach
+                if (fieldName !in boundedNames) return@forEach
+                boundedSeen.add("${tool.name}.$fieldName")
+                if (obj["maximum"] == null) unbounded.add("${tool.name}.$fieldName")
+            }
+        }
+        results.add(
+            if (unbounded.isEmpty()) {
+                CheckResult(
+                    "schema:integer_max",
+                    true,
+                    "覆盖 ${boundedSeen.size} 个数值字段（${boundedSeen.joinToString(",")}）均声明 maximum",
+                )
+            } else {
+                CheckResult("schema:integer_max", false, "以下数值字段缺少 maximum：$unbounded")
+            },
+        )
+
         results.add(assertCase("update:download:no_token") {
             val args = buildJsonObject { put("op", "download") }
             val reason = UpdateTool.validate(args)

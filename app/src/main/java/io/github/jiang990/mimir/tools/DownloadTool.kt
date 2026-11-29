@@ -79,7 +79,11 @@ object DownloadTool : MimirTool {
             }
             putJsonObject("force") {
                 put("type", "boolean")
-                put("description", "显式允许写入系统关键路径（/system、/data/adb 等），默认 false；判定发生在签发批准令牌之前")
+                put(
+                    "description",
+                    "write 与 delete 都生效：显式允许写入或删除系统关键路径（/system、/boot、/data/adb 等），默认 false。" +
+                        "带 force 的调用仍需审批，卡片会标 forced:true；判定发生在签发批准令牌之前",
+                )
                 put("default", false)
             }
         }

@@ -67,6 +67,7 @@ object LogcatTool : MimirTool {
                 put("type", "integer")
                 put("description", "可选：只读取指定进程的日志，0 表示不限")
                 put("minimum", 0)
+                put("maximum", 4_194_304)
                 put("default", 0)
             }
         }

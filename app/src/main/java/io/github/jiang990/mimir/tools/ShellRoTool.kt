@@ -39,6 +39,7 @@ object ShellRoTool : MimirTool {
             putJsonObject("cmd") {
                 put("type", "string")
                 put("description", "只读命令，首词必须在白名单内（cat/ls/grep/ps/dumpsys/getprop…）")
+                put("maxLength", 65536)
             }
             putJsonObject("timeout_ms") {
                 put("type", "integer")

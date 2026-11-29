@@ -68,8 +68,14 @@ object PkgTool : MimirTool {
                 if (apk.isNullOrBlank() && url.isNullOrBlank()) {
                     return "op=install 需要 apk_path 或 url"
                 }
-                if (!apk.isNullOrBlank() && !java.io.File(apk).exists()) {
-                    return "APK 不存在：$apk（未签发批准令牌）"
+                if (!apk.isNullOrBlank()) {
+                    if (!apk.startsWith("/")) {
+                        return "invalid_arguments: apk_path 必须是绝对路径（当前 $apk）；" +
+                            "相对路径不会按工作目录解析，未签发批准令牌"
+                    }
+                    if (!java.io.File(apk).exists()) {
+                        return "APK 不存在：$apk（未签发批准令牌）"
+                    }
                 }
             }
             else -> {
