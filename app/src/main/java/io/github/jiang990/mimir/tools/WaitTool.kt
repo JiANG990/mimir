@@ -63,6 +63,44 @@ object WaitTool : MimirTool {
         put("required", buildJsonArray { add(JsonPrimitive("until")) })
     }
 
+    /**
+     * 参数校验放在签发令牌之前（本工具只读，不会签令牌，但仍统一走这一层）：
+     * 错误码与 input/forward/undo 一致用 `invalid_arguments`，不再混进 `tool_error`。
+     */
+    override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
+        val until = args.stringOrNull("until")?.trim()
+        if (until.isNullOrEmpty()) {
+            return "invalid_arguments: 缺少参数 until（port:18100 | package:com.x | log:PATTERN | gateway_alive）"
+        }
+        when {
+            until == "gateway_alive" -> Unit
+            until.startsWith("port:") -> {
+                val value = until.removePrefix("port:").trim()
+                val parsed = value.toIntOrNull()
+                if (parsed == null || parsed !in 1..65535) {
+                    return "invalid_arguments: until 的端口非法：$value（应为 1–65535）"
+                }
+            }
+            until.startsWith("package:") -> {
+                val value = until.removePrefix("package:").trim()
+                if (value.isEmpty()) return "invalid_arguments: until 缺少包名：$until"
+                if (!PACKAGE_PATTERN.matches(value)) return "invalid_arguments: until 的包名非法：$value"
+            }
+            until.startsWith("log:") -> {
+                val value = until.removePrefix("log:")
+                if (value.isBlank()) return "invalid_arguments: until 缺少日志匹配串：$until"
+                try {
+                    Regex(value)
+                } catch (e: IllegalArgumentException) {
+                    return "invalid_arguments: until 的日志正则非法：${e.message ?: "无法编译"}"
+                }
+            }
+            else -> return "invalid_arguments: until 格式非法：$until（应为 port:… / package:… / log:… / gateway_alive）"
+        }
+        return null
+    }
+
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
         val until = args.stringOrNull("until")?.trim()
         if (until.isNullOrEmpty()) {

@@ -179,7 +179,10 @@ class ToolRegistry(
                 put("code", code)
                 put("tool", tool.name)
                 put("error", message)
-                put("note", "参数校验未通过，未签发批准令牌")
+                put(
+                    "note",
+                    if (tool.readOnly) "参数校验未通过，未执行" else "参数校验未通过，未签发批准令牌",
+                )
             }.toString()
             LogBus.warn("参数校验失败：${tool.name} / $message", sourceIp, tool.name)
             return ToolResult.error(text)
