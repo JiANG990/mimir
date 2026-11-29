@@ -19,6 +19,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import kotlinx.coroutines.flow.update
 
 /**
  * Streamable HTTP 传输层（design.md §3）与三层安全中间件（design.md §4）。
