@@ -57,8 +57,6 @@ object ForwardTool : MimirTool {
         return null
     }
 
-    private fun parsePort(text: String): Int? = text.toIntOrNull()?.takeIf { it in 1..65535 }
-
     /**
      * remote 既可能是 adb 规格（tcp:8080 / tcp:host:8080 / localabstract:name 等），
      * 也可能是裸的 host:port / port；这里按实际写法分别校验，不把合法用法拦死。
@@ -244,7 +242,15 @@ object ForwardTool : MimirTool {
         }
     }
 
-    /** 接受纯端口号，或 `tcp:8080` / `tcp:8080->tcp:80` 这类写法，取第一个数字。 */
-    private fun parsePort(text: String): Int? =
-        Regex("(\\d{1,5})").find(text)?.value?.toIntOrNull()?.takeIf { it in 1..65535 }
+    /**
+     * 接受纯端口号，或 `tcp:8080` / `tcp:8080->tcp:80` 这类写法，取其中第一个数字。
+     *
+     * 纯数字串按严格解析：`"12abc"` 这种带尾部垃圾的输入不接受，避免 `forward add` 把
+     * 一个看起来像端口的错误参数当成合法值转发出去。
+     */
+    private fun parsePort(text: String): Int? {
+        val trimmed = text.trim()
+        trimmed.toIntOrNull()?.let { return it.takeIf { port -> port in 1..65535 } }
+        return Regex("(\\d{1,5})").find(trimmed)?.value?.toIntOrNull()?.takeIf { it in 1..65535 }
+    }
 }
