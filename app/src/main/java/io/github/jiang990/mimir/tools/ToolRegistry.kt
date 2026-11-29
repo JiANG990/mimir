@@ -258,7 +258,7 @@ class ToolRegistry(
                     // 从外部无法区分，审阅者核对卡片就失去意义
                     putJsonObject("bound_to") {
                         put("arguments", args.toString())
-                        put("target_digest", artifact?.first ?: JsonNull)
+                        put("target_digest", if (artifact != null) JsonPrimitive(artifact.first) else JsonNull)
                         putJsonArray("covered_fields") {
                             add(JsonPrimitive("arguments"))
                             if (artifact != null) {
