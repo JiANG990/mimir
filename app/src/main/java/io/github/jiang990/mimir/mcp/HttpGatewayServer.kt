@@ -263,15 +263,16 @@ class HttpGatewayServer(
         val generation = ++watchdogGeneration
         watchdogThread = Thread({
             var probeFails = 0
-            var ticks = 0
             var lastTick = SystemClock.elapsedRealtime()
+            var lastProbe = 0L
+            val sleepMs = IDLE_TICK_MS
             while (running && generation == watchdogGeneration) {
-                runCatching { Thread.sleep(2_000) }
+                runCatching { Thread.sleep(sleepMs) }
                 if (!running || generation != watchdogGeneration) return@Thread
                 // 看门狗自己就是「进程还在转」的探针：一次睡 2s 却过了很久，
                 // 说明整个进程被系统挂起过（ColorOS 的 app_hans_limit_/SIGSTOP 就是这种）。
                 val nowTick = SystemClock.elapsedRealtime()
-                val gap = nowTick - lastTick - 2_000
+                val gap = nowTick - lastTick - sleepMs
                 lastTick = nowTick
                 val frozenJustNow = gap > FREEZE_GAP_MS
                 if (frozenJustNow) {
@@ -291,9 +292,13 @@ class HttpGatewayServer(
                     probeFails = 0
                     continue
                 }
-                // 线程活着不等于在 accept：正常情况下每 4s 探活一次；刚经历过冻结就立刻探活，
-                // 这样系统一解冻就能判断网关是否需要重建，不用再等一个完整周期。
-                if (!frozenJustNow && ++ticks % 2 != 0) continue
+                // 线程活着不等于在 accept，但「线程活着 + 端口仍绑定」已经能覆盖绝大多数故障。
+                // 以前每 8s 做一次 HTTP 自连接，是 ColorOS 判定「高耗电」的实打实信号，
+                // 结果被判 highpower 后整进程被清理——为了检测故障而制造故障，得不偿失。
+                // 现在：常规情况 60s 才自连一次；刚经历过冻结才立刻探活（解冻后要马上判断是否重建）。
+                val dueProbe = lastProbe == 0L || nowTick - lastProbe >= PROBE_INTERVAL_MS
+                if (!frozenJustNow && !dueProbe) continue
+                lastProbe = nowTick
                 if (probeSelf()) {
                     if (probeFails > 0) LogBus.info("自连接探活已恢复")
                     probeFails = 0
@@ -1024,6 +1029,12 @@ class HttpGatewayServer(
         t?.message ?: t?.javaClass?.simpleName ?: "未知错误"
 
     companion object {
+        /** 空闲时看门狗多久醒一次；只为检查 accept 线程存活，不做 HTTP 连接。 */
+        private const val IDLE_TICK_MS = 15_000L
+
+        /** HTTP 自连接探活的最小间隔；越稀疏越不像高耗电应用。 */
+        private const val PROBE_INTERVAL_MS = 60_000L
+
         /** 与彩虹桥一致的 accept backlog。 */
         private const val BACKLOG = 64
 

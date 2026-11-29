@@ -10,14 +10,16 @@ import java.util.Locale
  *
  * 目的：把「进程被系统挂起」和「网络被拦」分开。
  * LogBus 的文件写盘是队列化的，队列满会静默丢日志；所以「日志不增长」不能证明进程没在跑。
- * 这个线程每 2 秒覆盖写一次时间戳，只要时间戳在走，就说明进程仍在执行 Java 代码。
+ * 这个线程每 15 秒覆盖写一次时间戳，只要时间戳在走，就说明进程仍在执行 Java 代码。
  *
- * 每 20 秒把所有线程栈写进 threads.txt，后台卡住时直接看它停在哪个函数。
+ * 每 4 次心跳（60 秒）把所有线程栈写进 threads.txt，后台卡住时直接看它停在哪个函数。
+ * 间隔从 2 秒放宽到 15 秒：ColorOS 的「高耗电」判据看的是应用醒着的时间占比，
+ * 2 秒一次写盘本身就是 1800 次/小时的唤醒，等于自己举报自己。
  */
 object Heartbeat {
 
-    private const val INTERVAL_MS = 2_000L
-    private const val SNAPSHOT_EVERY = 10 // 每 10 次心跳（20 秒）抓一次线程栈
+    private const val INTERVAL_MS = 15_000L
+    private const val SNAPSHOT_EVERY = 4 // 每 4 次心跳（60 秒）抓一次线程栈
     private const val MAX_SNAPSHOT_BYTES = 256 * 1024
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
