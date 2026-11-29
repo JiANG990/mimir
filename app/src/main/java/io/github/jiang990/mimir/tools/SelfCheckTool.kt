@@ -142,6 +142,24 @@ object SelfCheckTool : MimirTool {
             })
         }
 
+        // 断言 5b：用户文件不能被误拦（保护过宽也是缺陷）
+        MUST_NOT_BE_PROTECTED.forEach { path ->
+            results.add(assertCase("not_protected:$path") {
+                fileTool ?: return@assertCase "目录中没有 file 工具，无法断言保护范围"
+                val probeArgs = buildJsonObject {
+                    put("op", "delete")
+                    put("path", path)
+                }
+                val reason = fileTool.validate(probeArgs)
+                if (!reason.isNullOrBlank()) {
+                    "file.validate({op:delete, path:$path}) 被当成受保护路径拦下了：$reason" +
+                        "（该路径是用户文件，保护范围过宽会让用户没法规过头像/截图等普通文件）"
+                } else {
+                    null
+                }
+            })
+        }
+
         // 断言 6：必填组合
         REQUIRED_CASES.forEach { case ->
             results.add(assertCase("required:${case.label}") {
@@ -292,10 +310,24 @@ object SelfCheckTool : MimirTool {
     private val UNKNOWN_ARGS: JsonObject = buildJsonObject { put("__selfcheck_probe__", 1) }
 
     /**
-     * 断言 5 的受保护路径。`/boot` 不在 FileTool 当前 PROTECTED_PATHS 里，
+     * 断言 5 的受保护路径。`/boot` 曾不在 FileTool 的保护名单里，
      * 保留它正是为了暴露「schema/文档承诺的受保护范围」与实现不一致的问题。
      */
     private val PROTECTED_PATHS = listOf("/system", "/boot", "/data/adb", "/")
+
+    /**
+     * 断言 5 的反向用例：这些是用户文件，不能被「系统关键路径」误伤。
+     *
+     * `/sdcard` 这个挂载根本身受保护，但它下面的用户数据不继承保护——外部实测
+     * 曾出现 `file delete /sdcard/mimir_shot.png` 被判成受保护路径，用户没法规
+     * 过 Mimir 清理自己的截图。保护过宽和假装保护一样是缺陷。
+     */
+    private val MUST_NOT_BE_PROTECTED = listOf(
+        "/sdcard/Download/x.png",
+        "/sdcard/DCIM/a.jpg",
+        "/sdcard/mimir_shot.png",
+        "/data/local/tmp/payload.txt",
+    )
 
     private val REQUIRED_CASES = listOf(
         RequireCase(

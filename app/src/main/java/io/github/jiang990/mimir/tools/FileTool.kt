@@ -39,18 +39,27 @@ object FileTool : MimirTool {
     private const val MAX_LIST = 2000
 
     /**
-     * 删除这些路径（及其下所有内容）必须先显式 force，避免一条命令清掉整机。
+     * 整树保护的路径：等于它、或位于它之下，都必须显式 `force:true`。
      *
-     * 判定是「规范化后等于或位于其下」，所以 `/system/bin` 被 `/system` 覆盖、
-     * `/data/user/0` 与 `/data/system` 被 `/data` 覆盖。根路径 `/` 只做精确匹配：
-     * 任何绝对路径都在 `/` 之下，若也按前缀处理会把普通删除全部拦死。
+     * 只收「整棵树都不该由 AI 随手删」的系统位置：`/system/bin` 被 `/system` 覆盖，
+     * `/data/user/0`、`/data/system`、`/data/adb` 被 `/data` 覆盖。
      */
-    private val PROTECTED_PATHS = listOf(
-        "/", "/system", "/system_root", "/vendor", "/product", "/apex", "/odm",
+    private val TREE_PROTECTED_PATHS = listOf(
+        "/system", "/system_root", "/vendor", "/product", "/apex", "/odm",
         "/boot", "/proc", "/dev", "/dev/block",
-        "/data", "/data/adb", "/data/system", "/data/user/0",
-        "/efs", "/persist", "/metadata", "/init.rc",
-        "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt",
+        "/data", "/efs", "/persist", "/metadata", "/init.rc",
+    )
+
+    /**
+     * 只保护自身的挂载根：删它本身要 `force:true`，但它下面的用户数据不继承保护。
+     *
+     * 为什么不能整树保护：`/sdcard` 下的 `Download`、`DCIM`、截图都是用户文件，
+     * 用户要 AI 清理自己存储里的东西是正常需求；把整棵树判成「系统关键路径」
+     * 会让 `file delete /sdcard/xxx.png` 被误拦（外部实测踩到过）。
+     * `/` 也在这里：任何绝对路径都在 `/` 之下，前缀判定会把所有删除拦死。
+     */
+    private val SELF_ONLY_PROTECTED_PATHS = listOf(
+        "/", "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt",
     )
 
     /**
@@ -85,11 +94,16 @@ object FileTool : MimirTool {
             normalized == allowed || normalized.startsWith("$allowed/")
         }
 
-    /** 受保护路径判定：规范化后做前缀归属判断，可写例外优先放行。 */
+    /**
+     * 受保护路径判定：可写例外优先放行，然后分「整树保护」和「仅保护自身」两档。
+     *
+     * @param path 用于在错误信息里展示的原始路径（提示用的是哪一档保护）
+     */
     private fun isProtectedPath(normalized: String): Boolean {
         if (isWritableException(normalized)) return false
-        return PROTECTED_PATHS.any { guarded ->
-            normalized == guarded || (guarded != "/" && normalized.startsWith("$guarded/"))
+        if (normalized in SELF_ONLY_PROTECTED_PATHS) return true
+        return TREE_PROTECTED_PATHS.any { guarded ->
+            normalized == guarded || normalized.startsWith("$guarded/")
         }
     }
 
@@ -101,7 +115,14 @@ object FileTool : MimirTool {
                 put("code", "protected_path")
                 put("path", path)
                 put("normalized_path", normalized)
-                put("error", "这是系统关键路径，已拦截；确实要删请显式传 force:true")
+                put(
+                    "error",
+                    if (normalized in SELF_ONLY_PROTECTED_PATHS) {
+                        "这是挂载根，删除等于清空整个挂载点；确实要删请显式传 force:true（其下的普通文件不受保护）"
+                    } else {
+                        "这是系统关键路径（整树受保护），已拦截；确实要删请显式传 force:true"
+                    },
+                )
                 put("identity", identity)
             }.toString(),
         )
