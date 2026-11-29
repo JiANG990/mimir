@@ -146,13 +146,13 @@ class ToolRegistry(
 
         // 未知参数一律拒绝：以前 `ui {"windows":true}` 这种 schema 里根本没有的参数会被静默吞掉，
         // 调用方看到「没报错」就以为功能生效了。按每个工具自己声明的 properties 做白名单。
-        val declaredKeys = try {
-            tool.inputSchema()["properties"]
-                ?.let { kotlinx.serialization.json.Json.parseToJsonElement(it.toString()).jsonObject }
-                ?.keys ?: emptySet()
+        val schema = try {
+            tool.inputSchema()
         } catch (t: Throwable) {
-            emptySet()
+            // schema 生成失败时无法做白名单与声明校验，保持原有行为交给工具自己的 validate。
+            buildJsonObject { }
         }
+        val declaredKeys = (schema["properties"] as? JsonObject)?.keys ?: emptySet()
         val unknownKeys = args.keys - declaredKeys - setOf("confirm")
         if (unknownKeys.isNotEmpty()) {
             val text = buildJsonObject {
@@ -163,6 +163,22 @@ class ToolRegistry(
                 put("note", "参数未在 schema 中声明，未签发批准令牌；该参数不会生效，以前的版本会静默忽略它")
             }.toString()
             LogBus.warn("未知参数：${tool.name} / ${unknownKeys.joinToString(",")}", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+
+        // schema 里声明的 required/type/enum/边界在这里兜底：以前这些只靠各工具的
+        // validate 手写，漏写就会带着非法参数签出批准令牌。语义校验仍留在各工具里。
+        SchemaGuard.check(tool.name, schema, args)?.let { reason ->
+            val text = buildJsonObject {
+                put("code", "invalid_arguments")
+                put("tool", tool.name)
+                put("error", reason)
+                put(
+                    "note",
+                    if (tool.readOnly) "参数校验未通过，未执行" else "参数校验未通过，未签发批准令牌",
+                )
+            }.toString()
+            LogBus.warn("参数校验失败：${tool.name} / $reason", sourceIp, tool.name)
             return ToolResult.error(text)
         }
 
