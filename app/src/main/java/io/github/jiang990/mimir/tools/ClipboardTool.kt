@@ -7,7 +7,9 @@ import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -48,6 +50,9 @@ object ClipboardGetTool : MimirTool {
 
 object ClipboardSetTool : MimirTool {
 
+    /** Android 剪贴板对超大内容行为不确定（截断或 OOM），先挡住。 */
+    private val maxTextChars = 65_536
+
     override val name: String = "clipboard_set"
     override val description: String =
         "写入剪贴板文本（支持中文与表情，可再配合 input keyevent 279 粘贴）；会覆盖原内容，需批准"
@@ -66,6 +71,26 @@ object ClipboardSetTool : MimirTool {
         put("required", kotlinx.serialization.json.buildJsonArray {
             add(kotlinx.serialization.json.JsonPrimitive("text"))
         })
+    }
+
+    /**
+     * 参数校验必须在签发批准令牌之前。
+     *
+     * `text` 是 schema 里的 required + string，缺参或类型错以前会直接签出一张
+     * `preview.length:0` 的白板卡片；而本工具 `reversible:false`、不备份剪贴板原文，
+     * 一旦批准原文就没了——审阅者必须能分辨「显式清空」和「根本没传」。
+     */
+    override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
+        val raw = args["text"]
+        if (raw == null || raw is JsonNull) return "invalid_arguments: 缺少参数 text（字段是必需的，可为空字符串以清空剪贴板）"
+        val primitive = raw as? JsonPrimitive
+            ?: return "invalid_arguments: text 需为字符串（当前为复合值）"
+        if (!primitive.isString) return "invalid_arguments: text 需为字符串（当前不是字符串）"
+        if (primitive.content.length > maxTextChars) {
+            return "invalid_arguments: text 过长（${primitive.content.length} 字符，上限 $maxTextChars）"
+        }
+        return null
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {

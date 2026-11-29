@@ -94,9 +94,12 @@ object ForwardTool : MimirTool {
         if (!primitive.isString) {
             return PortArg.WrongType(primitiveKind(primitive), primitive.content)
         }
-        val raw = primitive.content.trim()
-        val port = raw.toIntOrNull()
-        if (port == null || port !in PORT_RANGE) return PortArg.Invalid(raw)
+        val raw = primitive.content
+        // 端口串要严格：不接受前导/尾随空格，也不接受前导零。
+        // 否则审批卡片上写 "08080"、实际监听 8080，审阅者看到的值和真实值不一致。
+        if (!raw.matches(Regex("^(0|[1-9]\\d{0,4})$"))) return PortArg.Invalid(raw)
+        val port = raw.toInt()
+        if (port !in PORT_RANGE) return PortArg.Invalid(raw)
         return PortArg.Ok(port)
     }
 
