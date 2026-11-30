@@ -8,6 +8,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -109,9 +110,9 @@ object PlanTool : MimirTool {
             putJsonObject("op") {
                 put("type", "string")
                 putJsonArray("enum") {
-                    add("submit")
-                    add("apply")
-                    add("status")
+                    add(JsonPrimitive("submit"))
+                    add(JsonPrimitive("apply"))
+                    add(JsonPrimitive("status"))
                 }
                 put(
                     "description",
@@ -140,7 +141,7 @@ object PlanTool : MimirTool {
                             put("description", "该工具的原始参数对象；省略等同于空参数")
                         }
                     }
-                    putJsonArray("required") { add("tool") }
+                    putJsonArray("required") { add(JsonPrimitive("tool")) }
                 }
             }
             putJsonObject("note") {
@@ -156,7 +157,7 @@ object PlanTool : MimirTool {
                 put("description", "apply 必填：submit 返回的 approval_token（plan 令牌）")
             }
         }
-        putJsonArray("required") { add("op") }
+        putJsonArray("required") { add(JsonPrimitive("op")) }
     }
 
     override fun validate(args: JsonObject): String? {
