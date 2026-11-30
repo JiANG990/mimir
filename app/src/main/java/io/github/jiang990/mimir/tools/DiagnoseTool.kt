@@ -7,6 +7,7 @@ import io.github.jiang990.mimir.diag.SelfReport
 import io.github.jiang990.mimir.mcp.stringOrNull
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -181,7 +182,7 @@ object DiagnoseTool : MimirTool {
                     put("present", files.isNotEmpty())
                     putJsonObject("matched_files") {
                         put("source", "/data/anr（grep 'Cmd line: $pkg'）")
-                        put("files", buildJsonArray { files.forEach { add(it) } })
+                        put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
                     }
                 }
             }
@@ -204,7 +205,7 @@ object DiagnoseTool : MimirTool {
             if (fdCount != null) put("fd_count", fdCount) else put("fd_count", JsonNull)
             put("fd_source", "/proc/$pid/fd 条目数")
             if (recentEvents != null) {
-                put("recent_events", buildJsonArray { recentEvents.forEach { add(it) } })
+                put("recent_events", buildJsonArray { recentEvents.forEach { add(JsonPrimitive(it)) } })
             } else {
                 put("recent_events", JsonNull)
             }
@@ -213,7 +214,7 @@ object DiagnoseTool : MimirTool {
             put("apk", apk)
             put("timed_out", timedOut.isNotEmpty())
             if (timedOut.isNotEmpty()) {
-                put("timed_out_items", buildJsonArray { timedOut.distinct().forEach { add(it) } })
+                put("timed_out_items", buildJsonArray { timedOut.distinct().forEach { add(JsonPrimitive(it)) } })
                 put("note", "以下子项超时（${STEP_TIMEOUT_MS}ms），对应字段为 null：${timedOut.distinct().joinToString(",")}")
             }
         }
@@ -259,7 +260,7 @@ object DiagnoseTool : MimirTool {
                 put("values", buildJsonArray {
                     signatures.forEach { sig ->
                         val digest = MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
-                        add(digest.joinToString(":") { "%02x".format(it) })
+                        add(JsonPrimitive(digest.joinToString(":") { "%02x".format(it) }))
                     }
                 })
             }
