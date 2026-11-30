@@ -53,6 +53,13 @@ object PkgTool : MimirTool {
         if (op !in setOf("install", "uninstall", "stop", "disable", "enable")) {
             return "op 非法：$op（可选 install|uninstall|stop|disable|enable）"
         }
+        // clear_logcat 只对 install 有意义；其它 op 传了就明确报错，不静默忽略。
+        if (args.containsKey("clear_logcat")) {
+            if (op != "install") return "op=$op 不支持 clear_logcat，只有 install 可用"
+            if (args.booleanOrNull("clear_logcat") == null) {
+                return "clear_logcat 需为布尔值（true/false）"
+            }
+        }
         // 包名会进审批 action 与 shell 命令，所有 op 的 package 都先过统一字符集校验：
         // 分号、$、反引号、换行、斜杠、../ 之类的注入载荷在这里就被拒绝，
         // 而不是带着它们签发批准令牌。install 允许不带 package（用 apk_path / url），
@@ -112,6 +119,15 @@ object PkgTool : MimirTool {
             putJsonObject("clear") {
                 put("type", "boolean")
                 put("description", "仅 uninstall/stop/disable 可用：为 true 时追加 pm clear，擦除应用数据（不可恢复）")
+                put("default", false)
+            }
+            putJsonObject("clear_logcat") {
+                put("type", "boolean")
+                put(
+                    "description",
+                    "仅 install 可用：默认 false；为 true 时在安装成功后执行一次 logcat -c，" +
+                        "清空全局 logcat buffer（含其他 App 的日志）。清理失败不影响安装结果",
+                )
                 put("default", false)
             }
             putJsonObject("timeout_ms") {
@@ -213,6 +229,31 @@ object PkgTool : MimirTool {
         }
         val result = ctx.shell.run(command, timeoutMs)
         val success = succeeded(result)
+        val clearLogcat = args.booleanOrNull("clear_logcat") == true
+
+        // 清 logcat 是安装成功后的可选收尾：install 失败就不清；清理失败也不否定安装结果，
+        // 只用独立字段如实汇报，避免「装成功了却因为没有 logcat 权限而报整体失败」。
+        var logcatCleared = false
+        var logcatError: String? = null
+        if (clearLogcat && success) {
+            val cleared = ctx.shell.run("logcat -c", timeoutMs)
+            logcatCleared = !cleared.timedOut && cleared.exitCode == 0
+            if (!logcatCleared) {
+                logcatError = cleared.stderr.trim().ifBlank {
+                    if (cleared.timedOut) {
+                        "logcat -c 超时（${timeoutMs}ms）"
+                    } else {
+                        "logcat -c 退出码 ${cleared.exitCode}"
+                    }
+                }
+            }
+        }
+        val note = when {
+            !clearLogcat -> null
+            !success -> "安装失败，未清理 logcat buffer"
+            logcatCleared -> "已清理全局 logcat buffer（含其他 App 的日志）"
+            else -> "安装成功，但清理 logcat buffer 失败：$logcatError"
+        }
 
         val text = buildJsonObject {
             put("op", "install")
@@ -224,6 +265,11 @@ object PkgTool : MimirTool {
             put("elapsed_ms", result.elapsedMs)
             put("timed_out", result.timedOut)
             put("success", success)
+            if (clearLogcat) {
+                put("logcat_cleared", logcatCleared)
+                if (logcatError != null) put("logcat_clear_error", logcatError)
+            }
+            note?.let { put("note", it) }
         }.toString()
         return ToolResult(text, isError = !success)
     }

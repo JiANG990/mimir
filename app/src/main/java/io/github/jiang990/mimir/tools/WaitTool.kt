@@ -19,8 +19,12 @@ import kotlinx.serialization.json.putJsonObject
  * `wait`（apps / safe）——轮询等待端口 / 包 / 日志条件成立，以及网关 accept 恢复（design.md §0.4）。
  *
  * 轮询在 Kotlin 侧做循环：每轮只跑一条短命令（`ss -ltn` / `pm list packages` /
- * `logcat -d -t 200`），命中即返回；单条命令的超时与 [io.github.jiang990.mimir.shell.ShellRunner]
- * 的上限无关，因为循环本身在协程里。
+ * `logcat -d -t <有界窗口>`），命中即返回；单条命令的超时与
+ * [io.github.jiang990.mimir.shell.ShellRunner] 的上限无关，因为循环本身在协程里。
+ *
+ * `log:` 分支锚定**本次调用时刻**：每轮读取最近 [LOG_WINDOW_LINES] 行，解析行首
+ * `MM-DD HH:MM:SS.mmm` 时间戳，只接受 `>= 调用时刻` 的记录。因此不会命中调用之前的历史日志；
+ * 窗口有界，日志爆发超过该窗口时可能漏（见 until 参数的 description）。
  *
  * `gateway_alive` 是唯一不走 shell 的判据：直接读 [GatewayState] 的 running /
  * acceptThreadAlive / lastAcceptElapsedMs。它的适用范围必须诚实说明（见 description）。
@@ -33,7 +37,8 @@ object WaitTool : MimirTool {
     override val name: String = "wait"
     override val description: String =
         "轮询等待条件成立：port:<端口>（ss -ltn 监听表）、package:<包名>（pm list packages）、" +
-            "log:<正则>（logcat -d -t 200）、gateway_alive（读服务端 GatewayState：running 且 accept 线程存活，" +
+            "log:<正则>（锚定本次调用时刻，只认调用之后写入的日志；每轮读取最近 $LOG_WINDOW_LINES 行并按时间戳过滤）、" +
+            "gateway_alive（读服务端 GatewayState：running 且 accept 线程存活，" +
             "且最近 ${GATEWAY_ALIVE_WINDOW_MS / 1000}s 内有过 accept）。每 500ms 轮询一次，命中即返回 " +
             "{matched,elapsed_ms,detail}，超时返回 error。受网关单次调用 30s 上限约束，实际最长等待约 25s。" +
             "重要限制：本工具由 MCP 服务端执行，所以 gateway_alive 只在「服务端仍能处理本次请求、而网关状态刚恢复」" +
@@ -49,7 +54,8 @@ object WaitTool : MimirTool {
                 put("type", "string")
                 put("description",
                     "等待条件：port:18100（端口进入 LISTEN）、package:com.x.y（包已安装）、" +
-                        "log:正则（最近 200 行 logcat 命中）、gateway_alive（网关 accept 线程存活且 10s 内有 accept；" +
+                        "log:正则（只匹配本次调用之后写入的日志：每 500ms 读取最近 $LOG_WINDOW_LINES 行并按行首时间戳" +
+                        "过滤掉调用前的历史；日志爆发超过该窗口可能漏）、gateway_alive（网关 accept 线程存活且 10s 内有 accept；" +
                         "由服务端执行，客户端被冻结时无效）")
                 put("minLength", 1)
             }
@@ -110,6 +116,8 @@ object WaitTool : MimirTool {
         val requestedTimeout = (args.intOrNull("timeout_ms") ?: 60_000).coerceIn(500, 120_000)
         val effectiveTimeout = requestedTimeout.coerceAtMost(MAX_EFFECTIVE_WAIT_MS)
 
+        // log: 分支的时间锚点就是进入 call() 的时刻；历史日志一律不算命中。
+        val logAnchorMs = System.currentTimeMillis()
         val kind: String
         val value: String
         var port = 0
@@ -159,7 +167,7 @@ object WaitTool : MimirTool {
                 "port" -> checkPort(ctx, port)
                 "package" -> checkPackage(ctx, value)
                 "gateway_alive" -> checkGatewayAlive()
-                else -> checkLog(ctx, pattern!!)
+                else -> checkLog(ctx, pattern!!, logAnchorMs)
             }
             if (detail != null) {
                 return@withContext ToolResult.ok(
@@ -257,12 +265,51 @@ object WaitTool : MimirTool {
         return hit?.let { "已安装：$pkgName" }
     }
 
-    private suspend fun checkLog(ctx: ToolContext, pattern: Regex): String? {
-        val result = ctx.shell.run("logcat -d -t 200", 8_000)
+    /**
+     * 只认「调用时刻之后」的日志：读取有界的最近 [LOG_WINDOW_LINES] 行，
+     * 命中正则后再用行首时间戳与 [anchorMs] 比对，解析不出时间的行（分隔行等）直接跳过。
+     */
+    private suspend fun checkLog(ctx: ToolContext, pattern: Regex, anchorMs: Long): String? {
+        val result = ctx.shell.run("logcat -d -t $LOG_WINDOW_LINES", 8_000)
         if (result.stdout.isBlank()) return null
-        val hit = result.stdout.lines().firstOrNull { pattern.containsMatchIn(it) }
-        return hit?.let { "日志命中：${it.trim().take(300)}" }
+        for (line in result.stdout.lines()) {
+            if (!pattern.containsMatchIn(line)) continue
+            val timestamp = parseLogEpochMs(line) ?: continue
+            if (timestamp >= anchorMs) {
+                return "日志命中（调用时刻之后）：${line.trim().take(300)}"
+            }
+        }
+        return null
     }
+
+    /**
+     * 解析 logcat 默认 threadtime 行首的 `MM-DD HH:MM:SS.mmm` 为 epoch 毫秒。
+     *
+     * logcat 行本身不带年份：用设备当前年份补全，解析结果比 now 还晚一天以上时按上一年处理（跨年）。
+     */
+    private fun parseLogEpochMs(line: String): Long? {
+        if (line.length < 18) return null
+        val prefix = line.substring(0, 18)
+        if (!LOG_TIME_PREFIX.matches(prefix)) return null
+        return try {
+            val now = System.currentTimeMillis()
+            val year = java.text.SimpleDateFormat("yyyy", java.util.Locale.US).format(java.util.Date(now))
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                .apply { isLenient = false }
+            var parsed = sdf.parse("$year-$prefix")?.time ?: return null
+            if (parsed > now + 24 * 60 * 60 * 1000L) {
+                parsed = sdf.parse("${year.toInt() - 1}-$prefix")?.time ?: return null
+            }
+            parsed
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private val LOG_TIME_PREFIX = Regex("""^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$""")
+
+    /** 每轮读取的有界窗口：足够覆盖 500ms 内的增量日志，又不至于无上限读整块 buffer。 */
+    private const val LOG_WINDOW_LINES = 4000
 
     /**
      * call() 内的纵深防御：正常情况下 validate 层会先拒绝（见 [MimirTool.validate]），
