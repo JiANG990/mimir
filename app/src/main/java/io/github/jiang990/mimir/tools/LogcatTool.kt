@@ -4,6 +4,7 @@ import io.github.jiang990.mimir.privilege.Cap
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import kotlinx.serialization.json.put
