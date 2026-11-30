@@ -1,8 +1,10 @@
 package io.github.jiang990.mimir.tools
 
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.runtime.FreezeGaps
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
@@ -45,6 +47,9 @@ object LogcatTool : MimirTool {
 
     /** 设备不支持 -T 时，服务端按时间戳过滤所读取的有界窗口。 */
     private const val FALLBACK_WINDOW_LINES = 5000
+
+    /** 没有 since 锚点时，用最近 10 分钟作为 frozen_gaps 的重叠窗口。 */
+    private const val FROZEN_WINDOW_MS = 10 * 60 * 1000L
 
     /**
      * `lines` 若出现必须是整数且落在 1..[MAX_LINES]：非法值直接 invalid_arguments。
@@ -134,10 +139,12 @@ object LogcatTool : MimirTool {
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult {
+        val nowMs = System.currentTimeMillis()
         val lines = (args.intOrNull("lines") ?: DEFAULT_LINES).coerceIn(1, MAX_LINES)
         val pid = (args.intOrNull("pid") ?: 0).coerceAtLeast(0)
         val filter = args.stringOrNull("filter")?.trim()?.takeIf { it.isNotEmpty() }
 
+        // frozen_gaps 只取与本次读取窗口重叠的区间；没有 since 时按最近 10 分钟算。
         val sinceRaw = args.stringOrNull("since")?.trim()?.lowercase()
         val sinceMsRaw = args.longOrNull("since_ms")
         if (sinceRaw != null && sinceMsRaw != null) {
@@ -198,6 +205,8 @@ object LogcatTool : MimirTool {
             )
         }
 
+        val frozenFrom = sinceMs ?: (nowMs - FROZEN_WINDOW_MS)
+        val frozenGaps = FreezeGaps.overlapping(frozenFrom, nowMs)
         var filtered = if (filter == null) {
             result.stdout
         } else {
@@ -214,6 +223,20 @@ object LogcatTool : MimirTool {
                 buildJsonObject {
                     put("lines_returned", 0)
                     put("truncated", false)
+                    put("frozen_gaps", buildJsonArray {
+                        frozenGaps.forEach { gap ->
+                            add(buildJsonObject {
+                                put("from", gap.from)
+                                put("to", gap.to)
+                                put("gap_ms", gap.gapMs)
+                            })
+                        }
+                    })
+                    put(
+                        "frozen_note",
+                        "frozen_gaps 为本次读取窗口内 watchdog 检出的冻结区间（无重叠时为空数组）；" +
+                            "冻结期间内核仍采集日志，但本服务看不到这段时间的实时状态",
+                    )
                     if (sinceMs != null) {
                         put("since_ms", sinceMs)
                         put("since_mode", sinceMode)
@@ -278,6 +301,10 @@ object LogcatTool : MimirTool {
         val fullPath = if (truncated) spill(ctx, filtered) else null
         val notes = mutableListOf<String>()
         notes.add("scanned_lines 是本次读取窗口内实际数到的记录数，不是设备日志总量")
+        notes.add(
+            "frozen_gaps 只含本次读取窗口内 watchdog 检出的冻结区间（无重叠时为空数组）；" +
+                "冻结期间内核仍采集日志，但本服务看不到这段时间的实时状态",
+        )
         if (separatorCount > 0) {
             notes.add(
                 "已去掉 $separatorCount 行 logcat 缓冲区分隔行（--------- beginning of …）；" +
@@ -305,6 +332,15 @@ object LogcatTool : MimirTool {
                 put("since_mode", sinceMode)
                 if (sinceRaw == "now") put("since", "now")
             }
+            put("frozen_gaps", buildJsonArray {
+                frozenGaps.forEach { gap ->
+                    add(buildJsonObject {
+                        put("from", gap.from)
+                        put("to", gap.to)
+                        put("gap_ms", gap.gapMs)
+                    })
+                }
+            })
             put("note", notes.joinToString("；"))
             put("full_output_path", fullPath?.let { kotlinx.serialization.json.JsonPrimitive(it) }
                 ?: kotlinx.serialization.json.JsonNull)

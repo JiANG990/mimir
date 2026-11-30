@@ -6,6 +6,7 @@ import io.github.jiang990.mimir.log.LogEntry
 import io.github.jiang990.mimir.log.LogLevel
 import io.github.jiang990.mimir.security.IpWhitelist
 import io.github.jiang990.mimir.security.RateLimiter
+import io.github.jiang990.mimir.runtime.FreezeGaps
 import io.github.jiang990.mimir.security.TokenStore
 import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.coroutines.runBlocking
@@ -279,6 +280,7 @@ class HttpGatewayServer(
                     GatewayState.freezeCount.value += 1
                     GatewayState.lastFreezeGapMs.value = gap
                     GatewayState.lastFreezeElapsedMs.value = nowTick
+                    FreezeGaps.record(gap)
                     LogBus.warn("进程疑似被系统冻结 ${gap / 1000}s：期间不 accept，客户端表现为连接超时")
                 }
                 val current = acceptThread

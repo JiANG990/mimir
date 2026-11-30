@@ -4,6 +4,7 @@ import android.os.SystemClock
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.runtime.FreezeGaps
 import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -170,12 +171,27 @@ object WaitTool : MimirTool {
                 else -> checkLog(ctx, pattern!!, logAnchorMs)
             }
             if (detail != null) {
+                val now = System.currentTimeMillis()
                 return@withContext ToolResult.ok(
                     buildJsonObject {
                         put("matched", true)
                         put("until", until)
-                        put("elapsed_ms", System.currentTimeMillis() - startedAt)
+                        put("elapsed_ms", now - startedAt)
                         put("detail", detail.take(400))
+                        put("frozen_gaps", buildJsonArray {
+                            FreezeGaps.overlapping(startedAt, now).forEach { gap ->
+                                add(buildJsonObject {
+                                    put("from", gap.from)
+                                    put("to", gap.to)
+                                    put("gap_ms", gap.gapMs)
+                                })
+                            }
+                        })
+                        put(
+                            "frozen_note",
+                            "frozen_gaps 为本次等待窗口内 watchdog 检出的冻结区间（无重叠时为空数组）；" +
+                                "冻结期间内核仍采集日志，但本服务看不到这段时间的实时状态",
+                        )
                     }.toString(),
                 )
             }
@@ -189,6 +205,21 @@ object WaitTool : MimirTool {
                         put("requested_timeout_ms", requestedTimeout)
                         put("effective_timeout_ms", effectiveTimeout)
                         put("detail", "等待超时")
+                        val nowTimeout = System.currentTimeMillis()
+                        put("frozen_gaps", buildJsonArray {
+                            FreezeGaps.overlapping(startedAt, nowTimeout).forEach { gap ->
+                                add(buildJsonObject {
+                                    put("from", gap.from)
+                                    put("to", gap.to)
+                                    put("gap_ms", gap.gapMs)
+                                })
+                            }
+                        })
+                        put(
+                            "frozen_note",
+                            "frozen_gaps 为本次等待窗口内 watchdog 检出的冻结区间（无重叠时为空数组）；" +
+                                "冻结期间内核仍采集日志，但本服务看不到这段时间的实时状态",
+                        )
                         if (kind == "gateway_alive") {
                             put("last_state", gatewayStateSnapshot())
                         }

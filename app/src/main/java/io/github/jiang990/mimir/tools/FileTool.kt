@@ -36,6 +36,9 @@ object FileTool : MimirTool {
     override val requiredCaps: Set<Cap> = setOf(Cap.FILE)
 
     private const val MAX_READ_BYTES = 1024 * 1024
+
+    /** 摘要计算的文件大小上限：超过后不再整文件哈希（只返回 sha256:null），避免大文件读一页也算全文。 */
+    private const val MAX_DIGEST_BYTES = 64L * 1024 * 1024
     private const val MAX_LIST = 2000
 
     /** offset 上限：超过它就一定越界，越界与「读不到」必须由调用方通过 offset 回显自行判断。 */
@@ -214,6 +217,16 @@ object FileTool : MimirTool {
                 )
                 put("x-error-hint", "read 要读全文请省略 limit；list 默认整表，超过 MAX_LIST 时 truncated=true")
             }
+            putJsonObject("if_digest") {
+                put("type", "string")
+                put(
+                    "description",
+                    "可选：上次 read 得到的 sha256（对文件原始字节计算，不是解码后的文本）。" +
+                        "与当前文件摘要相同则只返回 {unchanged:true, sha256, bytes_total}、不返回 data_b64（省 token）；" +
+                        "不同或未传则按现有行为返回内容，并在结果里带 sha256 供下次使用；" +
+                        "非普通文件（如 /dev/zero）或超过 64 MiB 的文件不计算摘要，返回 sha256:null",
+                )
+            }
             putJsonObject("force") {
                 put("type", "boolean")
                 put(
@@ -283,6 +296,14 @@ object FileTool : MimirTool {
         )
     }
 
+    /** 对文件原始字节求 sha256；命令不可用或输出异常时返回 null（不影响正常读取）。 */
+    private suspend fun fileSha256(ctx: ToolContext, path: String): String? {
+        val r = ctx.shell.run("sha256sum ${quote(path)} 2>/dev/null", 10_000)
+        if (r.timedOut || r.busy || r.exitCode != 0) return null
+        val token = r.stdout.trim().substringBefore('\n').substringBefore(' ').trim()
+        return token.takeIf { it.matches(Regex("[0-9a-fA-F]{64}")) }?.lowercase()
+    }
+
     // ---- 各操作 ----
 
     private suspend fun stat(ctx: ToolContext, path: String): ToolResult {
@@ -328,6 +349,30 @@ object FileTool : MimirTool {
         val total = stParts.getOrNull(0)?.toLongOrNull() ?: 0L
         val start = if (total > 0) minOf(offset, total) else offset
 
+        // 文件摘要按原始字节算（不是 Base64 解码后的文本），命中 if_digest 时直接返回
+        // unchanged，不读正文、不做 Base64，省掉整个内容传输。
+        // 只对常规文件算摘要：/dev/zero 这类字符设备、fifo 会读不完（sha256sum 卡死）；
+        // 超过 MAX_DIGEST_BYTES 的大文件也不整文件哈希，避免读一页却要扫全文。
+        val isRegularFile = stParts.getOrNull(1).orEmpty().contains("regular")
+        val sha256 = if (isRegularFile && (total == 0L || total <= MAX_DIGEST_BYTES)) {
+            fileSha256(ctx, path)
+        } else {
+            null
+        }
+        val wantDigest = args.stringOrNull("if_digest")?.trim()?.lowercase()
+        if (!wantDigest.isNullOrEmpty() && sha256 != null && wantDigest == sha256) {
+            return ToolResult.ok(
+                buildJsonObject {
+                    put("path", path)
+                    put("unchanged", true)
+                    put("sha256", sha256)
+                    put("bytes_total", if (total > 0) total else start)
+                    put("offset", start)
+                    put("identity", identity)
+                }.toString(),
+            )
+        }
+
         // 不依赖 st_size 的流式读取：procfs/sysfs 的 st_size 恒为 0，旧实现用
         // min(limit, total - start) 算出 want=0，/proc/version 这类文件会被静默读空。
         // tail|head 只按字节数截断，对伪文件与无限流（/dev/zero）同样成立——
@@ -360,6 +405,7 @@ object FileTool : MimirTool {
                 put("offset_out_of_range", true)
             }
                 put("bytes_total", bytesTotal)
+                if (sha256 == null) put("sha256", kotlinx.serialization.json.JsonNull) else put("sha256", sha256)
                 put("data_b64", b64)
                 put("truncated", truncated)
                 put("identity", identity)

@@ -36,12 +36,26 @@ object CrashTool : MimirTool {
     override fun inputSchema(): JsonObject = buildJsonObject {
         put("type", "object")
         putJsonObject("properties") {
+            putJsonObject("op") {
+                put("type", "string")
+                put(
+                    "description",
+                    "last（默认）= 最近一次崩溃/ANR 的合并摘要：logcat FATAL EXCEPTION 段、" +
+                        "tombstone signal 与 backtrace 前 30 帧、ANR 摘要、设备上下文；" +
+                        "list = 按 source 列出历史条目（原行为）。省略 op 时：带了 source 按 list 处理，否则按 last",
+                )
+                put("enum", buildJsonArray {
+                    add(JsonPrimitive("last"))
+                    add(JsonPrimitive("list"))
+                })
+                put("default", "last")
+            }
             putJsonObject("source") {
                 put("type", "string")
                 put(
                     "description",
-                    "崩溃来源：dropbox=持久化崩溃记录（shell 可读），anr=ANR 现场（需 root），" +
-                        "tombstone=native 崩溃（需 root），all=全部",
+                    "仅 op=list 使用：dropbox=持久化崩溃记录（shell 可读），anr=ANR 现场（需 root），" +
+                        "tombstone=native 崩溃（需 root），all=全部；显式 op=last 时传 source 会被拒绝",
                 )
                 put("enum", buildJsonArray {
                     listOf("dropbox", "anr", "tombstone", "all").forEach { add(JsonPrimitive(it)) }
@@ -59,10 +73,44 @@ object CrashTool : MimirTool {
                 put("default", 20)
             }
         }
-        put("required", buildJsonArray { add(JsonPrimitive("source")) })
+    }
+
+    /** op 决定返回形态：last 是合并摘要，list 是历史条目列表。 */
+    override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
+        // 省略 op 时保持向后兼容：带 source 视为 list，否则视为 last。
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+            ?: if (args["source"] != null) "list" else "last"
+        if (op !in setOf("last", "list")) {
+            return "invalid_arguments: op 非法：$op（可选 last|list）"
+        }
+        if (op == "last") {
+            if (args["source"] != null) {
+                return "invalid_arguments: op=last 不接受 source（source 仅 op=list 使用）"
+            }
+            if (args["limit"] != null) {
+                return "invalid_arguments: op=last 不接受 limit（limit 仅 op=list 使用）"
+            }
+        }
+        if (op == "list") {
+            val source = args.stringOrNull("source")?.trim()?.lowercase()
+            if (source.isNullOrEmpty()) {
+                return "invalid_arguments: op=list 需要参数 source（dropbox|anr|tombstone|all）"
+            }
+            if (source !in SOURCES) {
+                return "invalid_arguments: 参数 source 非法：$source，可选 dropbox|anr|tombstone|all"
+            }
+        }
+        return null
     }
 
     override suspend fun call(ctx: ToolContext, args: JsonObject): ToolResult = withContext(Dispatchers.IO) {
+        val op = args.stringOrNull("op")?.trim()?.lowercase()
+            ?: if (args["source"] != null) "list" else "last"
+        if (op == "last") {
+            val pkg = args.stringOrNull("package")?.trim()?.takeIf { it.isNotEmpty() }
+            return@withContext lastSummary(ctx, pkg)
+        }
         val source = args.stringOrNull("source")?.trim()?.lowercase()
         if (source.isNullOrEmpty()) {
             return@withContext ToolResult.error("缺少参数 source（dropbox|anr|tombstone|all）")
@@ -136,6 +184,234 @@ object CrashTool : MimirTool {
             }
         }.toString()
         ToolResult.ok(text)
+    }
+
+    // ---------------------------------------------------------------- op=last
+
+    /**
+     * `op=last`：最近一次崩溃/ANR 的合并摘要。
+     *
+     * 只读：logcat 扫最近 [LOGCAT_SCAN_LINES] 行找最后一段 FATAL EXCEPTION（不再按固定行数截断，
+     * 一直补到该 pid 的堆栈结束），tombstone 给 signal + 前 [TOMBSTONE_FRAMES] 帧，anr 给摘要，
+     * 另附设备上下文。整段受 [MAX_LAST_BYTES] 字节预算约束，触顶时落盘并标 truncated。
+     */
+    private suspend fun lastSummary(ctx: ToolContext, pkg: String?): ToolResult {
+        val notes = mutableListOf<String>()
+
+        // ① logcat FATAL EXCEPTION 段
+        val logcat = ctx.shell.run("logcat -d -t $LOGCAT_SCAN_LINES", timeoutMs = 20_000)
+        val block = if (logcat.timedOut || logcat.exitCode != 0) {
+            notes.add("logcat 读取失败：${logcat.stderr.trim().take(200)}")
+            null
+        } else {
+            findLastFatalBlock(logcat.stdout, pkg)
+        }
+        if (block == null && !logcat.timedOut && logcat.exitCode == 0) {
+            notes.add(
+                "logcat 最近 $LOGCAT_SCAN_LINES 行里没有找到" +
+                    (pkg?.let { "包 $it 的" } ?: "") + " FATAL EXCEPTION 段（可能已滚出缓冲区，或这次不是 Java 崩溃）",
+            )
+        }
+
+        // ② tombstone
+        val tombRaw = ctx.shell.run(READ_TOMBSTONE_CMD, timeoutMs = 10_000).stdout
+        val tombFile = Regex("""__TOMB__:(\S+)""").find(tombRaw)?.groupValues?.getOrNull(1) ?: ""
+        if (tombRaw.isBlank()) {
+            notes.add("读不到 /data/tombstones（需要 root；当前后端为 ${ctx.backend.level.label}），native 崩溃段不可用")
+        }
+
+        // ③ ANR
+        val anrRaw = ctx.shell.run(READ_ANR_CMD, timeoutMs = 10_000).stdout
+        val anrFile = Regex("""__ANR__:(\S+)""").find(anrRaw)?.groupValues?.getOrNull(1) ?: ""
+        if (anrRaw.isBlank()) {
+            notes.add("读不到 /data/anr（需要 root；当前后端为 ${ctx.backend.level.label}），ANR 段不可用")
+        }
+
+        // ④ 设备/版本/时间上下文
+        val contextJson = deviceContext(ctx)
+
+        fun render(lines: List<String>?, truncated: Boolean, path: String?): String {
+            val renderedBlock = block?.let { b -> b.copy(lines = lines ?: b.lines) }
+            return buildLastJson(
+                pkg = pkg,
+                block = renderedBlock,
+                tombRaw = tombRaw,
+                tombFile = tombFile,
+                anrRaw = anrRaw,
+                anrFile = anrFile,
+                contextJson = contextJson,
+                notes = notes,
+                truncated = truncated,
+                path = path,
+            )
+        }
+
+        val full = render(null, truncated = false, path = null)
+        val overBudget = full.length > MAX_LAST_BYTES
+        var finalLines = block?.lines
+        if (overBudget && block != null) {
+            finalLines = takeLinesWithinBudget(block.lines, MAX_LAST_BYTES / 2)
+        }
+        val path = if (overBudget) spill(ctx, full) else null
+        if (overBudget) {
+            notes.add("合并摘要超过 ${MAX_LAST_BYTES / 1024} KiB，logcat 堆栈已截断；完整内容见 full_output_path")
+        }
+        return ToolResult.ok(render(finalLines, truncated = overBudget, path = path))
+    }
+
+    private fun buildLastJson(
+        pkg: String?,
+        block: FatalBlock?,
+        tombRaw: String,
+        tombFile: String,
+        anrRaw: String,
+        anrFile: String,
+        contextJson: JsonObject,
+        notes: List<String>,
+        truncated: Boolean,
+        path: String?,
+    ): String = buildJsonObject {
+        put("op", "last")
+        if (pkg != null) put("package", pkg)
+        putJsonObject("logcat_fatal") {
+            put("available", block != null)
+            put("source", "logcat -d -t $LOGCAT_SCAN_LINES")
+            if (block != null) {
+                if (block.pid.isNotEmpty()) put("pid", block.pid)
+                put("lines", buildJsonArray { block.lines.forEach { add(JsonPrimitive(it)) } })
+            } else {
+                put("lines", buildJsonArray { })
+            }
+        }
+        putJsonObject("tombstone") {
+            val available = tombRaw.isNotBlank()
+            put("available", available)
+            put("source", "/data/tombstones（需要 root）")
+            if (tombFile.isNotBlank()) put("file", tombFile)
+            val signal = signalLineOf(tombRaw)
+            if (signal != null) put("signal", signal) else put("signal", kotlinx.serialization.json.JsonNull)
+            put("backtrace_frames", buildJsonArray {
+                backtraceFrames(tombRaw).forEach { add(JsonPrimitive(it)) }
+            })
+        }
+        putJsonObject("anr") {
+            val available = anrRaw.isNotBlank()
+            put("available", available)
+            put("source", "/data/anr（需要 root）")
+            if (anrFile.isNotBlank()) put("file", anrFile)
+            put("time", anrTimeOf(anrRaw))
+            put("summary", anrSummaryOf(anrRaw).take(600))
+        }
+        put("context", contextJson)
+        put("truncated", truncated)
+        put(
+            "full_output_path",
+            path?.let { JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull,
+        )
+        if (notes.isNotEmpty()) {
+            put("notes", buildJsonArray { notes.forEach { add(JsonPrimitive(it)) } })
+        }
+    }.toString()
+
+    private data class FatalBlock(val pid: String, val lines: List<String>)
+
+    /** logcat 的 threadtime 行：`MM-DD HH:MM:SS.mmm PID TID L TAG: msg`。 */
+    private fun pidOfLogLine(line: String): String? {
+        if (line.length < 19) return null
+        return line.substring(18).trimStart().substringBefore(' ').toIntOrNull()?.toString()
+    }
+
+    /**
+     * 找最后一段 FATAL EXCEPTION，并按 pid 向上补 `Process:`/`Caused by:`、向下补齐堆栈。
+     * 堆栈行不做固定行数截断，长度只受上层字节预算约束。
+     */
+    private fun findLastFatalBlock(raw: String, pkg: String?): FatalBlock? {
+        val lines = raw.lines()
+        val candidates = lines.indices.filter { lines[it].contains("FATAL EXCEPTION") }
+        for (index in candidates.asReversed()) {
+            val pid = pidOfLogLine(lines[index]) ?: ""
+            var start = index
+            for (back in 1..20) {
+                val prevIndex = index - back
+                if (prevIndex < 0) break
+                val prev = lines[prevIndex]
+                if (prev.isBlank()) break
+                start = prevIndex
+                if (prev.contains("Process:")) break
+            }
+            var end = index
+            while (end + 1 < lines.size) {
+                val next = lines[end + 1]
+                if (next.isBlank()) break
+                val nextPid = pidOfLogLine(next)
+                val trimmed = next.trimStart()
+                val looksStack = trimmed.startsWith("at ") || trimmed.startsWith("Caused by") ||
+                    trimmed.startsWith("... ") || trimmed.startsWith("Suppressed:") ||
+                    trimmed.startsWith("| ") || (pid.isNotEmpty() && nextPid == pid)
+                if (!looksStack) break
+                end++
+            }
+            val blockLines = lines.subList(start, end + 1)
+            val blockText = blockLines.joinToString("\n")
+            if (pkg != null && !blockText.contains(pkg)) continue
+            return FatalBlock(pid, blockLines)
+        }
+        return null
+    }
+
+    private fun takeLinesWithinBudget(lines: List<String>, budget: Int): List<String> {
+        val out = mutableListOf<String>()
+        var used = 0
+        for (line in lines) {
+            val clipped = line.take(MAX_STACK_LINE_CHARS)
+            if (used + clipped.length > budget) break
+            out.add(clipped)
+            used += clipped.length
+        }
+        return if (out.isEmpty() && lines.isNotEmpty()) listOf(lines.first().take(MAX_STACK_LINE_CHARS)) else out
+    }
+
+    private val SIGNAL_PATTERN = Regex("""^signal \d+ .*""")
+    private val FRAME_PATTERN = Regex("""^\s*#\d+ .*""")
+
+    private fun signalLineOf(raw: String): String? =
+        raw.lines().map { it.trim() }.firstOrNull { SIGNAL_PATTERN.matches(it) }?.take(300)
+
+    private fun backtraceFrames(raw: String): List<String> =
+        raw.lines().map { it.trim() }.filter { FRAME_PATTERN.matches(it) }
+            .take(TOMBSTONE_FRAMES).map { it.take(MAX_STACK_LINE_CHARS) }
+
+    private fun anrTimeOf(raw: String): String =
+        ANR_TIME.find(raw)?.groupValues?.getOrNull(1) ?: ""
+
+    private fun anrSummaryOf(raw: String): String {
+        val wanted = listOf("Subject:", "Reason:", "ANR in ", "Abort message:")
+        val parts = raw.lines().map { it.trim() }
+            .filter { line -> wanted.any { line.contains(it) } }
+            .take(6)
+        return if (parts.isEmpty()) "" else parts.joinToString("；")
+    }
+
+    private suspend fun deviceContext(ctx: ToolContext): JsonObject {
+        val props = ctx.shell.run(DEVICE_CONTEXT_CMD, timeoutMs = 8_000).stdout.lines()
+        fun propOrNull(index: Int): String? = props.getOrNull(index)?.trim()?.takeIf { it.isNotEmpty() }
+        return buildJsonObject {
+            put("model", propOrNull(0) ?: "")
+            put("android_version", propOrNull(1) ?: "")
+            put("sdk", propOrNull(2) ?: "")
+            put("fingerprint", propOrNull(3) ?: "")
+            put("collected_at_ms", System.currentTimeMillis())
+        }
+    }
+
+    private fun spill(ctx: ToolContext, text: String): String? = try {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss-SSS", java.util.Locale.US)
+            .format(java.util.Date())
+        val file = java.io.File(ctx.appContext.cacheDir, "crash-last-$stamp.json")
+        file.writeText(text)
+        file.absolutePath
+    } catch (t: Throwable) {
+        null
     }
 
     private data class CrashEntry(
@@ -229,6 +505,15 @@ object CrashTool : MimirTool {
 
     /** 单条堆栈的字符上限：40 行 × 240 字符会超过 8 KiB，这里再压一道。 */
     private const val STACK_CHAR_BUDGET = 1_200
+
+    /** op=last：logcat 扫描窗口、tombstone 帧数、整段字节预算。 */
+    private const val LOGCAT_SCAN_LINES = 4000
+    private const val TOMBSTONE_FRAMES = 30
+    private const val MAX_LAST_BYTES = 7_000
+
+    private const val DEVICE_CONTEXT_CMD =
+        "getprop ro.product.model; getprop ro.build.version.release; " +
+            "getprop ro.build.version.sdk; getprop ro.build.fingerprint"
 
     private const val DROPBOX_CMD =
         "dumpsys dropbox --print system_app_crash data_app_crash 2>/dev/null | head -c 131072"

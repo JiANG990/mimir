@@ -1,5 +1,6 @@
 package io.github.jiang990.mimir.tools
 
+import io.github.jiang990.mimir.mcp.booleanOrNull
 import io.github.jiang990.mimir.mcp.intOrNull
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
@@ -93,6 +94,15 @@ object JobTool : MimirTool {
                 put("description", "start 可选：超过该时长自动强杀，默认不限")
                 put("minimum", 100)
             }
+            putJsonObject("root") {
+                put("type", "boolean")
+                put(
+                    "description",
+                    "仅 start 可用：默认 false = 以应用自身身份执行；true = 经特权后端以 root 身份执行。" +
+                        "审批条件不变（start 仍必须批准令牌），只是改审批通过后的执行身份；需要 Root 后端与 SHELL 能力",
+                )
+                put("default", false)
+            }
             putJsonObject("job_id") {
                 put("type", "string")
                 put("description", "status / kill 必填：start 返回的 job_id（1-64 个字母/数字/下划线/连字符）")
@@ -108,9 +118,9 @@ object JobTool : MimirTool {
         if (op.isNullOrBlank()) return ToolResult.error("缺少参数 op（start|status|list|kill）")
         return when (op) {
             "start" -> start(ctx, args)
-            "status" -> status(args)
-            "list" -> list()
-            "kill" -> kill(args)
+            "status" -> status(ctx, args)
+            "list" -> list(ctx)
+            "kill" -> kill(ctx, args)
             else -> ToolResult.error("不支持的 op：$op（可选 start|status|list|kill）")
         }
     }
@@ -119,6 +129,7 @@ object JobTool : MimirTool {
         val cmd = args.stringOrNull("cmd")
         if (cmd.isNullOrBlank()) return ToolResult.error("start 需要参数 cmd")
         val timeoutMs = args.intOrNull("timeout_ms")?.takeIf { it > 0 }
+        if (args.booleanOrNull("root") == true) return startRoot(ctx, cmd, timeoutMs)
 
         val jobId = try {
             withContext(Dispatchers.IO) { JobStore.start(cmd, timeoutMs) }
@@ -138,9 +149,74 @@ object JobTool : MimirTool {
         )
     }
 
-    private fun status(args: JsonObject): ToolResult {
+    /** root 任务：身份与副作用都如实标注，别把 root 说成 app。 */
+    private suspend fun startRoot(ctx: ToolContext, cmd: String, timeoutMs: Int?): ToolResult {
+        if (io.github.jiang990.mimir.privilege.Cap.SHELL !in ctx.backend.capabilities()) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "shell_capability_missing")
+                    put("error", "当前后端不支持 shell，无法以 root 执行")
+                    put("backend", ctx.backend.level.label)
+                    put("note", "root=true 未生效，本次没有启动任何进程；去掉 root 可以应用身份执行")
+                }.toString(),
+            )
+        }
+        if (ctx.backend.level != io.github.jiang990.mimir.privilege.Level.ROOT) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "root_required")
+                    put("error", "root=true 需要 Root 后端，当前为 ${ctx.backend.level.label}")
+                    put("backend", ctx.backend.level.label)
+                    put("note", "不降级成应用身份执行；无 Root 时请去掉 root")
+                }.toString(),
+            )
+        }
+        val jobId = try {
+            RootJobStore.start(cmd, timeoutMs, ctx.shell, ctx.appContext.cacheDir)
+        } catch (t: Throwable) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "job_start_failed")
+                    put("error", t.message ?: t.javaClass.simpleName)
+                }.toString(),
+            )
+        }
+        return ToolResult.ok(
+            buildJsonObject {
+                put("job_id", jobId)
+                put("state", "running")
+                put("cmd", cmd)
+                put("identity", "root")
+                put("backend", ctx.backend.level.label)
+                put(
+                    "note",
+                    "经特权后端以 root 身份异步执行；输出靠轮询读文件，超过 64 KiB 只保留尾部；" +
+                        "kill 终止的是外层 sh 的 pid，命令内部再 fork 的子进程不保证被一并终止",
+                )
+            }.toString(),
+        )
+    }
+
+    private suspend fun status(ctx: ToolContext, args: JsonObject): ToolResult {
         val id = args.stringOrNull("job_id")?.trim()
         if (id.isNullOrBlank()) return ToolResult.error("status 需要参数 job_id")
+        val root = RootJobStore.status(id, ctx.shell)
+        if (root != null) {
+            return ToolResult.ok(
+                buildJsonObject {
+                    put("job_id", root.id)
+                    put("state", root.state)
+                    val code = root.exitCode
+                    if (code == null) put("exit_code", JsonNull) else put("exit_code", code)
+                    put("elapsed_ms", root.elapsedMs)
+                    put("stdout_tail", root.stdoutTail)
+                    put("stderr_tail", root.stderrTail)
+                    put("cmd", root.cmd)
+                    put("identity", "root")
+                    put("pid", root.pid)
+                }.toString(),
+            )
+        }
         val job = JobStore.status(id) ?: return jobNotFound(id, "status")
         return ToolResult.ok(
             buildJsonObject {
@@ -152,26 +228,39 @@ object JobTool : MimirTool {
                 put("stdout_tail", job.stdoutTail)
                 put("stderr_tail", job.stderrTail)
                 put("cmd", job.cmd)
+                put("identity", "app")
             }.toString(),
         )
     }
 
-    private fun list(): ToolResult = ToolResult.ok(
-        buildJsonObject {
-            put("jobs", buildJsonArray {
-                JobStore.list().forEach { job ->
-                    add(buildJsonObject {
-                        put("job_id", job.id)
-                        put("state", job.state)
-                        val code = job.exitCode
-                        if (code == null) put("exit_code", JsonNull) else put("exit_code", code)
-                        put("elapsed_ms", job.elapsedMs)
-                        put("cmd", job.cmd)
-                    })
-                }
-            })
-        }.toString(),
-    )
+    private suspend fun list(ctx: ToolContext): ToolResult {
+        val roots = RootJobStore.list(ctx.shell)
+        val entries = buildJsonArray {
+            roots.forEach { job ->
+                add(buildJsonObject {
+                    put("job_id", job.id)
+                    put("state", job.state)
+                    val code = job.exitCode
+                    if (code == null) put("exit_code", JsonNull) else put("exit_code", code)
+                    put("elapsed_ms", job.elapsedMs)
+                    put("cmd", job.cmd)
+                    put("identity", "root")
+                })
+            }
+            JobStore.list().forEach { job ->
+                add(buildJsonObject {
+                    put("job_id", job.id)
+                    put("state", job.state)
+                    val code = job.exitCode
+                    if (code == null) put("exit_code", JsonNull) else put("exit_code", code)
+                    put("elapsed_ms", job.elapsedMs)
+                    put("cmd", job.cmd)
+                    put("identity", "app")
+                })
+            }
+        }
+        return ToolResult.ok(buildJsonObject { put("jobs", entries) }.toString())
+    }
 
     /** 资源不存在统一错误码：与 undo_not_found 对齐，status / kill 两处共用。 */
     private fun jobNotFound(jobId: String, op: String): ToolResult = ToolResult.error(
@@ -184,9 +273,30 @@ object JobTool : MimirTool {
         }.toString(),
     )
 
-    private fun kill(args: JsonObject): ToolResult {
+    private suspend fun kill(ctx: ToolContext, args: JsonObject): ToolResult {
         val id = args.stringOrNull("job_id")?.trim()
         if (id.isNullOrBlank()) return ToolResult.error("kill 需要参数 job_id")
+        val rootJob = RootJobStore.kill(id, ctx.shell)
+        if (rootJob != null) {
+            return if (!rootJob.killed) {
+                ToolResult.ok(
+                    buildJsonObject {
+                        put("job_id", rootJob.id)
+                        put("state", rootJob.state)
+                        put("note", "job 已结束，未执行 kill")
+                    }.toString(),
+                )
+            } else {
+                ToolResult.ok(
+                    buildJsonObject {
+                        put("job_id", rootJob.id)
+                        put("state", rootJob.state)
+                        put("killed", true)
+                        put("identity", "root")
+                    }.toString(),
+                )
+            }
+        }
         val job = JobStore.kill(id) ?: return jobNotFound(id, "kill")
         if (!job.killed) {
             return ToolResult.ok(
@@ -202,6 +312,7 @@ object JobTool : MimirTool {
                 put("job_id", job.id)
                 put("state", job.state)
                 put("killed", true)
+                put("identity", "app")
             }.toString(),
         )
     }

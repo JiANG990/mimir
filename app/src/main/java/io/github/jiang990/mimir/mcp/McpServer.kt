@@ -100,7 +100,7 @@ class McpServer(
     private suspend fun dispatch(method: String, params: JsonObject, sourceIp: String?): JsonElement =
         when (method) {
             "ping" -> buildJsonObject { }
-            "tools/list" -> registry.listTools()
+            "tools/list" -> registry.listTools(params)
             "tools/call" -> callTool(params, sourceIp)
             "resources/list" -> listResources()
             "resources/read" -> readResource(params)

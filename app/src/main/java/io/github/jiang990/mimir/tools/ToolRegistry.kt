@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -83,6 +84,7 @@ class ToolRegistry(
         DownloadTool,
         UiTool,
         EnvTool,
+        ClockTool,
         JobTool,
         ClipboardGetTool,
         UndoTool,
@@ -131,13 +133,44 @@ class ToolRegistry(
     fun find(name: String): MimirTool? = catalog.firstOrNull { it.name == name }
 
     /** `tools/list` 的 result。 */
-    fun listTools(): JsonObject = buildJsonObject {
+    /**
+     * 工具清单。
+     *
+     * 全量清单（每个工具带完整 inputSchema）在 80+ 个工具时是一份很大的响应，而调用方通常
+     * 只需要「有哪些工具」再做选择。两个可选参数用来省掉这部分开销，语义都在返回的
+     * `list_mode` 里如实标注：
+     * - `compact=true`：省略 inputSchema，description 只留第一句（最多 80 字）；
+     * - `only=["logcat","file"]`：只返回这些名字的工具。
+     * 两者都是本服务的扩展参数，MCP 客户端不传就得到原来的全量清单。
+     */
+    fun listTools(params: JsonObject? = null): JsonObject {
+        val compact = (params?.get("compact") as? JsonPrimitive)?.let {
+            if (it.isString) null else it.content.toBooleanStrictOrNull()
+        } == true
+        val only = (params?.get("only") as? JsonArray)?.mapNotNull {
+            (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()
+        }?.filter { it.isNotEmpty() }?.toSet()
+        val tools = visibleTools().filter { only == null || it.name in only }
+        return buildJsonObject {
+        if (compact || only != null) {
+            putJsonObject("list_mode") {
+                put("compact", compact)
+                if (only != null) {
+                    put("only", buildJsonArray { only.forEach { add(JsonPrimitive(it)) } })
+                }
+                put(
+                    "note",
+                    if (compact) "compact 模式省略了 inputSchema，参数别用猜的：对要调的工具单独再要一次清单（不传 compact）"
+                    else "已按 only 过滤；清单其余部分与全量一致",
+                )
+            }
+        }
         put("tools", buildJsonArray {
-            visibleTools().forEach { tool ->
+            tools.forEach { tool ->
                 add(buildJsonObject {
                     put("name", tool.name)
-                    put("description", tool.description)
-                    put("inputSchema", tool.inputSchema())
+                    put("description", if (compact) firstSentence(tool.description, 80) else tool.description)
+                    if (!compact) put("inputSchema", tool.inputSchema())
                     // 读写分离要由服务端声明，不能靠调用方自律（MCP 2025-06-18 的 annotations）
                     putJsonObject("annotations") {
                         put("title", tool.name)
@@ -150,6 +183,14 @@ class ToolRegistry(
                 })
             }
         })
+        }
+    }
+
+    /** compact 清单用：只留第一句，避免把整段说明都塞进上下文。 */
+    private fun firstSentence(text: String, maxChars: Int): String {
+        val cut = text.indexOfFirst { it == '。' || it == '.' || it == '；' || it == ';' }
+        val head = if (cut > 0) text.substring(0, cut + 1) else text
+        return if (head.length <= maxChars) head else head.take(maxChars - 1) + "…"
     }
 
     /**
