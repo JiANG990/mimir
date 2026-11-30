@@ -221,6 +221,33 @@ fun StatusScreen(onOpenPermissions: () -> Unit = {}) {
             }
         }
 
+        // ---- 实验功能 ----
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("计划授权（plan）", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "实验功能，默认关闭。打开后可以把多条需要审批的操作合成一份清单、整份批准一次，" +
+                                "不再逐条确认；每一步执行时仍会重跑全部前置检查并校验参数指纹，首个失败即中止。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.planEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch { app.settings.setPlanEnabled(enabled) }
+                        },
+                    )
+                }
+            }
+        }
+
         // ---- 检查更新 / OTA ----
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

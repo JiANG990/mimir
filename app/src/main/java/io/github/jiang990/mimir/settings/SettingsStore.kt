@@ -55,6 +55,13 @@ data class GatewaySettings(
      * 移出审批体系。默认必须关，只能由用户在界面上显式打开。
      */
     val silentInstall: Boolean = false,
+    /**
+     * 计划授权（plan 工具）开关（默认关）。
+     *
+     * 打开后 AI 可以把多条敏感操作合成一份清单，整份批准一次、逐条执行，
+     * 逐步审批被跳过；执行前仍做完整前置检查与参数指纹绑定，首个失败即中止。
+     */
+    val planEnabled: Boolean = false,
 )
 
 class SettingsStore(context: Context) {
@@ -99,6 +106,10 @@ class SettingsStore(context: Context) {
     suspend fun setSilentInstall(value: Boolean) =
         dataStore.edit { it[KEY_SILENT_INSTALL] = value }
 
+    /** 计划授权开关；变化不影响已是运行中的网关（工具每次调用时读取）。 */
+    suspend fun setPlanEnabled(value: Boolean) =
+        dataStore.edit { it[KEY_PLAN_ENABLED] = value }
+
     private fun Preferences.toSettings(): GatewaySettings {
         val packages = this[KEY_PACKAGES]
             ?.mapNotNull { name -> runCatching { ToolPackage.valueOf(name) }.getOrNull() }
@@ -117,6 +128,7 @@ class SettingsStore(context: Context) {
                 ?: BackendMode.AUTO,
             autoUpdate = this[KEY_AUTO_UPDATE] ?: true,
             silentInstall = this[KEY_SILENT_INSTALL] ?: false,
+            planEnabled = this[KEY_PLAN_ENABLED] ?: false,
         )
     }
 
@@ -130,5 +142,6 @@ class SettingsStore(context: Context) {
         val KEY_BACKEND_MODE = stringPreferencesKey("backend_mode")
         val KEY_AUTO_UPDATE = booleanPreferencesKey("auto_update")
         val KEY_SILENT_INSTALL = booleanPreferencesKey("silent_install")
+        val KEY_PLAN_ENABLED = booleanPreferencesKey("plan_enabled")
     }
 }

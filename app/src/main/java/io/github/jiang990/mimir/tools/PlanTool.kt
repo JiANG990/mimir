@@ -1,9 +1,9 @@
 package io.github.jiang990.mimir.tools
 
-import android.content.Context
 import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.settings.SettingsStore
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - `status`：查看进度（进程内保存，网关重启即失效）。
  *
  * 安全边界：
- * 1. 开关默认关闭（SharedPreferences `mimir_plan/enabled`，默认 false），关闭时任何 op 都
+ * 1. 开关默认关闭（`SettingsStore.planEnabled`，App 状态页「实验功能」里打开），关闭时任何 op 都
  *    只返回 `plan_disabled`，不签发令牌、不执行；
  * 2. 每一步**执行时**都由 [ToolRegistry.executePlanStep] 重跑与 `call()` 相同的完整前置检查，
  *    submit 时的检查只是提前给出反馈，不构成放行依据；
@@ -47,8 +47,6 @@ object PlanTool : MimirTool {
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = emptySet()
 
-    private const val PREFS = "mimir_plan"
-    private const val PREF_ENABLED = "enabled"
     private const val MAX_STEPS = 20
     private const val TOKEN_TTL_MS = 300_000L
 
@@ -194,9 +192,8 @@ object PlanTool : MimirTool {
 
     // ---- 开关 ----
 
-    private fun enabled(ctx: ToolContext): Boolean =
-        ctx.appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(PREF_ENABLED, false)
+    private suspend fun enabled(ctx: ToolContext): Boolean =
+        SettingsStore(ctx.appContext).snapshot().planEnabled
 
     private fun disabled(): ToolResult = ToolResult.error(
         buildJsonObject {
@@ -208,7 +205,7 @@ object PlanTool : MimirTool {
             )
             put(
                 "enable",
-                "开关读取 SharedPreferences $PREFS/$PREF_ENABLED（默认 false）；本工具不会修改它",
+                "开关在 App 状态页「实验功能」里（SettingsStore.planEnabled，默认 false）；本工具不会修改它",
             )
         }.toString(),
     )
