@@ -61,7 +61,7 @@
 被调试 App 通过一条 `ContentProvider`（只导出给自己，`android:exported="false"`，Mimir 以 root 身份读取）或一个 `Intent`/`FileProvider` 约定文件声明：
 
 ```
-/data/data/<pkg>/files/mimir_endpoint.json
+/data/data/<pkg>/files/mimir_state.json
 {"name": "dumpState", "version": 1, "call": "dumpState", "note": "返回当前页面/登录态/请求队列/缓存命中率"}
 ```
 

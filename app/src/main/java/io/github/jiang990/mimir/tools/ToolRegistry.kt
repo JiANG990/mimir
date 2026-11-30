@@ -102,6 +102,8 @@ class ToolRegistry(
         McpAppsTool,
         // 应用自更新
         UpdateTool,
+        // 计划授权（实验功能，默认关闭；见 PlanTool）
+        PlanTool,
     )
 
     /** 见类注释；M1 默认 false。 */
@@ -198,95 +200,7 @@ class ToolRegistry(
      */
     suspend fun call(tool: MimirTool, args: JsonObject, sourceIp: String?): ToolResult {
         val backend = effectiveBackend()
-        if (backend.level == Level.RESTRICTED && tool.requiredCaps.isNotEmpty()) {
-            val text = "当前没有可用的特权后端"
-            LogBus.add(
-                LogEntry(level = LogLevel.WARN, sourceIp = sourceIp, tool = tool.name, summary = text, isError = true)
-            )
-            return ToolResult.error(text)
-        }
-
-        // 未知参数一律拒绝：以前 `ui {"windows":true}` 这种 schema 里根本没有的参数会被静默吞掉，
-        // 调用方看到「没报错」就以为功能生效了。按每个工具自己声明的 properties 做白名单。
-        val schema = try {
-            tool.inputSchema()
-        } catch (t: Throwable) {
-            // schema 生成失败时无法做白名单与声明校验，保持原有行为交给工具自己的 validate。
-            buildJsonObject { }
-        }
-        val declaredKeys = (schema["properties"] as? JsonObject)?.keys ?: emptySet()
-        val unknownKeys = args.keys - declaredKeys - setOf("confirm")
-        if (unknownKeys.isNotEmpty()) {
-            val text = buildJsonObject {
-                put("code", "invalid_arguments")
-                put("tool", tool.name)
-                put("error", "未知参数：${unknownKeys.joinToString(",")}")
-                put("allowed", buildJsonArray { declaredKeys.sorted().forEach { add(JsonPrimitive(it)) } })
-                put("note", "参数未在 schema 中声明，未签发批准令牌；该参数不会生效，以前的版本会静默忽略它")
-            }.toString()
-            LogBus.warn("未知参数：${tool.name} / ${unknownKeys.joinToString(",")}", sourceIp, tool.name)
-            return ToolResult.error(text)
-        }
-
-        // schema 里声明的 required/type/enum/边界在这里兜底：以前这些只靠各工具的
-        // validate 手写，漏写就会带着非法参数签出批准令牌。语义校验仍留在各工具里。
-        SchemaGuard.check(tool.name, schema, args)?.let { reason ->
-            val text = buildJsonObject {
-                put("code", "invalid_arguments")
-                put("tool", tool.name)
-                put("error", reason)
-                put(
-                    "note",
-                    if (tool.readOnly) "参数校验未通过，未执行" else "参数校验未通过，未签发批准令牌",
-                )
-            }.toString()
-            LogBus.warn("参数校验失败：${tool.name} / $reason", sourceIp, tool.name)
-            return ToolResult.error(text)
-        }
-
-        // 顺序必须是「校验 → 发令牌 → 执行」：先校验，避免非法参数白走一遍审批
-        tool.validate(args)?.let { reason ->
-            // 约定：validate 可以用「错误码: 说明」指定结构化错误码（例如 file 的
-            // protected_path）；没有合法前缀时沿用 invalid_arguments。
-            val separator = reason.indexOf(':')
-            val prefix = if (separator > 0) reason.substring(0, separator) else ""
-            val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
-            val code = if (hasCode) prefix else "invalid_arguments"
-            val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
-            // note 必须与 code 语义一致：job_not_found / not_found 是「对象不存在」，
-            // 说成「参数校验未通过」会误导调用方去改参数或找授权
-            val note = when {
-                code != "invalid_arguments" -> "前置检查未通过（$code），本次调用未执行"
-                tool.readOnly -> "参数校验未通过，未执行"
-                else -> "参数校验未通过，未签发批准令牌"
-            }
-            val text = buildJsonObject {
-                put("code", code)
-                put("tool", tool.name)
-                put("error", message)
-                put("note", note)
-            }.toString()
-            LogBus.warn("参数校验失败：${tool.name} / $message", sourceIp, tool.name)
-            return ToolResult.error(text)
-        }
-
-        // 单点前置：任何接受 path 的写类工具都在这里过一遍受保护路径判定。
-        // 各工具 validate() 里的同类调用保留为二次防线，但新增工具漏写时不会再漏判。
-        PathGuard.check(tool.name, args)?.let { reason ->
-            val separator = reason.indexOf(':')
-            val prefix = if (separator > 0) reason.substring(0, separator) else ""
-            val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
-            val code = if (hasCode) prefix else "invalid_arguments"
-            val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
-            val text = buildJsonObject {
-                put("code", code)
-                put("tool", tool.name)
-                put("error", message)
-                put("note", "路径判定未通过，未签发批准令牌")
-            }.toString()
-            LogBus.warn("路径校验失败：${tool.name} / $message", sourceIp, tool.name)
-            return ToolResult.error(text)
-        }
+        prechecks(tool, args, backend, sourceIp)?.let { return it }
 
         // 高危操作二次确认：第一次只发批准令牌与动作摘要，拿到 confirm 才真执行
         ApprovalPolicy.requiresApproval(tool, args)?.let { requestedAction ->
@@ -449,6 +363,151 @@ class ToolRegistry(
             LogBus.info("高危操作已批准执行：${tool.name} / $action", sourceIp, tool.name, backend.level.label)
         }
 
+        return executeChecked(tool, args, backend, sourceIp)
+    }
+
+    /**
+     * `call()` 与 [executePlanStep] 共用的执行前检查：后端能力 → 未知参数白名单 → SchemaGuard
+     * → `tool.validate()` → PathGuard。
+     *
+     * 抽成一处是为了让「单次调用」与「计划里的一步」共用同一份判定：以后任何一侧收紧，
+     * 另一侧自动生效，不会出现两份检查慢慢漂移。返回非 null 表示已拒绝（响应与审计都已写）。
+     */
+    private fun prechecks(
+        tool: MimirTool,
+        args: JsonObject,
+        backend: PrivBackend,
+        sourceIp: String?,
+    ): ToolResult? {
+        if (backend.level == Level.RESTRICTED && tool.requiredCaps.isNotEmpty()) {
+            val text = "当前没有可用的特权后端"
+            LogBus.add(
+                LogEntry(level = LogLevel.WARN, sourceIp = sourceIp, tool = tool.name, summary = text, isError = true)
+            )
+            return ToolResult.error(text)
+        }
+
+        // 未知参数一律拒绝：以前 `ui {"windows":true}` 这种 schema 里根本没有的参数会被静默吞掉，
+        // 调用方看到「没报错」就以为功能生效了。按每个工具自己声明的 properties 做白名单。
+        val schema = try {
+            tool.inputSchema()
+        } catch (t: Throwable) {
+            // schema 生成失败时无法做白名单与声明校验，保持原有行为交给工具自己的 validate。
+            buildJsonObject { }
+        }
+        val declaredKeys = (schema["properties"] as? JsonObject)?.keys ?: emptySet()
+        val unknownKeys = args.keys - declaredKeys - setOf("confirm")
+        if (unknownKeys.isNotEmpty()) {
+            val text = buildJsonObject {
+                put("code", "invalid_arguments")
+                put("tool", tool.name)
+                put("error", "未知参数：${unknownKeys.joinToString(",")}")
+                put("allowed", buildJsonArray { declaredKeys.sorted().forEach { add(JsonPrimitive(it)) } })
+                put("note", "参数未在 schema 中声明，未签发批准令牌；该参数不会生效，以前的版本会静默忽略它")
+            }.toString()
+            LogBus.warn("未知参数：${tool.name} / ${unknownKeys.joinToString(",")}", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+
+        // schema 里声明的 required/type/enum/边界在这里兜底：以前这些只靠各工具的
+        // validate 手写，漏写就会带着非法参数签出批准令牌。语义校验仍留在各工具里。
+        SchemaGuard.check(tool.name, schema, args)?.let { reason ->
+            val text = buildJsonObject {
+                put("code", "invalid_arguments")
+                put("tool", tool.name)
+                put("error", reason)
+                put(
+                    "note",
+                    if (tool.readOnly) "参数校验未通过，未执行" else "参数校验未通过，未签发批准令牌",
+                )
+            }.toString()
+            LogBus.warn("参数校验失败：${tool.name} / $reason", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+
+        // 顺序必须是「校验 → 发令牌 → 执行」：先校验，避免非法参数白走一遍审批
+        tool.validate(args)?.let { reason ->
+            // 约定：validate 可以用「错误码: 说明」指定结构化错误码（例如 file 的
+            // protected_path）；没有合法前缀时沿用 invalid_arguments。
+            val separator = reason.indexOf(':')
+            val prefix = if (separator > 0) reason.substring(0, separator) else ""
+            val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
+            val code = if (hasCode) prefix else "invalid_arguments"
+            val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
+            // note 必须与 code 语义一致：job_not_found / not_found 是「对象不存在」，
+            // 说成「参数校验未通过」会误导调用方去改参数或找授权
+            val note = when {
+                code != "invalid_arguments" -> "前置检查未通过（$code），本次调用未执行"
+                tool.readOnly -> "参数校验未通过，未执行"
+                else -> "参数校验未通过，未签发批准令牌"
+            }
+            val text = buildJsonObject {
+                put("code", code)
+                put("tool", tool.name)
+                put("error", message)
+                put("note", note)
+            }.toString()
+            LogBus.warn("参数校验失败：${tool.name} / $message", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+
+        // 单点前置：任何接受 path 的写类工具都在这里过一遍受保护路径判定。
+        // 各工具 validate() 里的同类调用保留为二次防线，但新增工具漏写时不会再漏判。
+        PathGuard.check(tool.name, args)?.let { reason ->
+            val separator = reason.indexOf(':')
+            val prefix = if (separator > 0) reason.substring(0, separator) else ""
+            val hasCode = prefix.isNotEmpty() && prefix.matches(Regex("[a-z][a-z0-9_]{2,40}"))
+            val code = if (hasCode) prefix else "invalid_arguments"
+            val message = if (hasCode) reason.substring(separator + 1).trimStart() else reason
+            val text = buildJsonObject {
+                put("code", code)
+                put("tool", tool.name)
+                put("error", message)
+                put("note", "路径判定未通过，未签发批准令牌")
+            }.toString()
+            LogBus.warn("路径校验失败：${tool.name} / $message", sourceIp, tool.name)
+            return ToolResult.error(text)
+        }
+        return null
+    }
+
+    /**
+     * 计划授权（`plan` 工具）的单步执行入口。
+     *
+     * 前置检查与 [call] 完全相同（[prechecks] + [UndoStore.preflight]），区别只有一处：
+     * 跳过 ApprovalGate 的签票/校验分支——计划授权在 submit 时已整份批准（令牌绑定整份
+     * 清单指纹），每一步不再单独发卡。internal 且只接受已解析的 [MimirTool]：MCP 请求
+     * 参数进不到这里，只有 [PlanTool] 会传入它自己校验过、且刚重算过指纹的步骤。
+     */
+    internal suspend fun executePlanStep(
+        tool: MimirTool,
+        args: JsonObject,
+        planId: String,
+        stepIndex: Int,
+        sourceIp: String?,
+    ): ToolResult {
+        val backend = effectiveBackend()
+        prechecks(tool, args, backend, sourceIp)?.let { return it }
+        val ctx = ToolContext(appContext, backend, shellRunner)
+        // submit 之后设备状态可能已变化（undo 撤销点前提、文件是否存在），执行前再预检一次；
+        // preflight 不通过时不执行、不消耗撤销点，与 call() 的时序一致。
+        UndoStore.preflight(ctx, tool, args)?.let { return ToolResult.error(it) }
+        return executeChecked(tool, args, backend, sourceIp, auditTag = "plan_id=$planId step_index=$stepIndex ")
+    }
+
+    /**
+     * 通过前置检查后的执行段：快照 → 执行 → 撤销点收尾 → 响应截断 → 审计。
+     *
+     * @param auditTag 计划执行时带 `plan_id` 与步骤序号（复用既有 [LogEntry.summary]），
+     *   单次调用为空串。
+     */
+    private suspend fun executeChecked(
+        tool: MimirTool,
+        args: JsonObject,
+        backend: PrivBackend,
+        sourceIp: String?,
+        auditTag: String = "",
+    ): ToolResult {
         val toolCtx = ToolContext(appContext, backend, shellRunner)
         // 事务性：执行前落快照。拿不到快照也要让调用方知道「这一步没有退路」。
         // 只读工具没有副作用，既不需要快照，也不该在响应里塞 reversible 字段
@@ -480,7 +539,7 @@ class ToolRegistry(
                 tool = tool.name,
                 backend = backend.level.label,
                 elapsedMs = elapsedMs,
-                summary = "args=${Redactor.sanitize(args)} result=${Redactor.sanitizeText(result.text)}",
+                summary = "${auditTag}args=${Redactor.sanitize(args)} result=${Redactor.sanitizeText(result.text)}",
                 isError = result.isError,
             )
         )
