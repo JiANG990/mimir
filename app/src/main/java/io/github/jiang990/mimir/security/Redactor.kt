@@ -22,6 +22,8 @@ object Redactor {
 
     private val SENSITIVE_KEYS = setOf(
         "key", "password", "passwd", "token", "secret", "authorization", "cookie", "credential", "apikey", "api_key",
+        // 审批令牌字段名是 confirm，不带 confirm 时 apv-… 会原样落进审计摘要
+        "confirm",
     )
 
     fun sanitize(args: JsonObject): String = truncate(redact(args).toString())

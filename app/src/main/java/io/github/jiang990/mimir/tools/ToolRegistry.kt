@@ -487,12 +487,36 @@ class ToolRegistry(
         sourceIp: String?,
     ): ToolResult {
         val backend = effectiveBackend()
+        // 与 McpServer 的 tools/call 同款门禁：能力包关掉、后端不支持、缺少必需能力时，
+        // 计划步骤也不能成为一个绕过 tools/list 可见性的旁路。
+        if (!isVisible(tool, backend, enabledPackagesProvider())) {
+            return ToolResult.error(
+                buildJsonObject {
+                    put("code", "tool_not_available")
+                    put("tool", tool.name)
+                    put("step_index", stepIndex)
+                    put("error", "当前后端或能力包未启用该工具，计划步骤不执行")
+                }.toString(),
+            )
+        }
         prechecks(tool, args, backend, sourceIp)?.let { return it }
         val ctx = ToolContext(appContext, backend, shellRunner)
         // submit 之后设备状态可能已变化（undo 撤销点前提、文件是否存在），执行前再预检一次；
         // preflight 不通过时不执行、不消耗撤销点，与 call() 的时序一致。
         UndoStore.preflight(ctx, tool, args)?.let { return ToolResult.error(it) }
         return executeChecked(tool, args, backend, sourceIp, auditTag = "plan_id=$planId step_index=$stepIndex ")
+    }
+
+    /**
+     * plan 步骤的「被操作对象」摘要，与 [call] 审批分支里绑定的对象身份同源：
+     * `update` → 缓存 APK 的 artifact 摘要；`file` write/delete → 路径+存在性+大小摘要；
+     * 其余工具没有可复算的实体对象，返回 null。
+     *
+     * submit 时记录一次，apply 执行该步之前再算一次比对：审批之后被替换的目标不再照做。
+     */
+    internal suspend fun planTargetDigest(tool: MimirTool, args: JsonObject): String? {
+        if (tool.name == "update") return UpdateArtifact.compute(appContext)?.first
+        return ApprovalBinding.objectTarget(tool.name, args)?.digest
     }
 
     /**

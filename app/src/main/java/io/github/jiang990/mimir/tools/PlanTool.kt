@@ -63,7 +63,12 @@ object PlanTool : MimirTool {
     /** 结果摘要上限：results 里不回显整段输出。 */
     private const val SUMMARY_CHARS = 240
 
-    private class Step(val tool: String, val args: JsonObject) {
+    private class Step(
+        val tool: String,
+        val args: JsonObject,
+        /** submit 时被操作对象的摘要（update 的 APK / file 的路径+存在性+大小）；无实体对象为 null */
+        val targetDigest: String?,
+    ) {
         /** 人能读懂的单步标签：有 op 时写成 `tool.op`。 */
         fun label(): String {
             val op = args.stringOrNull("op")?.trim()?.lowercase().orEmpty()
@@ -241,16 +246,22 @@ object PlanTool : MimirTool {
             if ("confirm" in stepArgs) {
                 return invalidStep(index, "plan 的步骤不要自带 confirm（整份清单由 plan 令牌批准）")
             }
+            // 可见性与 tools/call 一致：能力包关闭、后端不支持、缺必需能力时一步都不许进清单
+            if (!registry.isVisible(tool)) {
+                return invalidStep(index, "tool_not_available: 当前后端或能力包未启用该工具：$toolName")
+            }
             // 提前跑一遍前置检查只是为了把失败落到具体某一步；apply 时 executePlanStep
             // 会重跑 ToolRegistry 里同一份共享检查，这里漏判的步骤不会因此被放行。
             precheckStep(ctx, tool, stepArgs)?.let { return invalidStep(index, it) }
-            steps += Step(toolName, stepArgs)
+            val targetDigest = registry.planTargetDigest(tool, stepArgs)
+            steps += Step(toolName, stepArgs, targetDigest)
         }
 
         prune()
-        val fingerprint = fingerprint(steps)
-        val action = "计划执行 ${steps.size} 步：" + steps.joinToString(" → ") { it.label() }
         val planId = newPlanId()
+        // 指纹绑定 plan_id、步骤序号与对象摘要：不同计划、不同顺序、对象不同都是不同的牌
+        val fingerprint = fingerprint(planId, steps)
+        val action = "计划执行 ${steps.size} 步：" + steps.joinToString(" → ") { it.label() }
         // 令牌绑定整份清单指纹；同一份清单重复 submit 会复用未过期的那枚（ApprovalGate 语义）
         val token = ApprovalGate.issue(name, fingerprint, action)
         plans[planId] = Record(
@@ -328,7 +339,7 @@ object PlanTool : MimirTool {
         }
         try {
             // 指纹必须从「将要执行的那份清单」重算：记录在签发后被改动过就不再执行。
-            val nowFingerprint = fingerprint(record.steps)
+            val nowFingerprint = fingerprint(record.id, record.steps)
             if (nowFingerprint != record.fingerprint) {
                 record.state = "aborted"
                 record.stopReason = "plan_changed"
@@ -366,7 +377,8 @@ object PlanTool : MimirTool {
                     }.toString(),
                 )
             }
-            record.state = "applied"
+            // 先置 running：进程中途被杀时 status 不会伪装成「跑完了」
+            record.state = "running"
             LogBus.info("plan 开始执行：plan_id=$planId steps=${record.steps.size}", null, name)
 
             val registry = registry(ctx)
@@ -389,9 +401,27 @@ object PlanTool : MimirTool {
                             }.toString(),
                         )
                     } else {
-                        // 注意：这里没有 sourceIp —— MimirTool.call 不携带它，步骤级审计如实留空；
-                        // 本次 plan 调用本身的 sourceIp 仍由 ToolRegistry.call 记录。
-                        registry.executePlanStep(tool, step.args, planId, index, null)
+                        // 对象复算：审批之后被替换的目标不再照做（与 call() 的 target_changed 同款）
+                        val actualDigest = registry.planTargetDigest(tool, step.args)
+                        if (actualDigest != step.targetDigest) {
+                            ToolResult.error(
+                                buildJsonObject {
+                                    put(
+                                        "code",
+                                        if (step.tool == "update") "update_artifact_changed" else "target_changed",
+                                    )
+                                    put("tool", step.tool)
+                                    put("step_index", index)
+                                    put("error", "被操作对象在整份批准之后发生了变化，这一步不执行")
+                                    put("expected_digest", step.targetDigest ?: "none")
+                                    put("actual_digest", actualDigest ?: "none")
+                                }.toString(),
+                            )
+                        } else {
+                            // 注意：这里没有 sourceIp —— MimirTool.call 不携带它，步骤级审计如实留空；
+                            // 本次 plan 调用本身的 sourceIp 仍由 ToolRegistry.call 记录。
+                            registry.executePlanStep(tool, step.args, planId, index, null)
+                        }
                     }
                     results += stepResult(index, step, result)
                     if (result.isError) {
@@ -412,6 +442,18 @@ object PlanTool : MimirTool {
 
             if (finishedInTime == null) {
                 stoppedAt = inFlight
+                // 该步在取消点被切断：可能已经产生副作用，如实标记 unknown，避免调用方当它没跑过而重试
+                results += buildJsonObject {
+                    put("index", inFlight)
+                    put("tool", record.steps.getOrNull(inFlight)?.tool.orEmpty())
+                    put("ok", false)
+                    put("state", "unknown")
+                    put("code", "plan_step_interrupted")
+                    put(
+                        "note",
+                        "这一步在总时长上限处被中断，是否已产生副作用未知；重试前请先自行核对设备状态",
+                    )
+                }
                 stopReason =
                     "整份计划超过 ${PLAN_TOTAL_TIMEOUT_MS / 1000}s 总时长上限，已中止；第 $inFlight 步未完成（0 基索引）"
                 LogBus.warn("plan 超时中止：plan_id=$planId step_index=$inFlight", null, name)
@@ -488,12 +530,16 @@ object PlanTool : MimirTool {
      * 只用来「按名字解析工具对象」并复用 [ToolRegistry.executePlanStep]。
      * enabledPackages 传空集：这里不查可见性，与 McpServer 按名字 find 的语义一致。
      */
-    private fun registry(ctx: ToolContext): ToolRegistry = ToolRegistry(
-        appContext = ctx.appContext,
-        backendProvider = { ctx.backend },
-        enabledPackagesProvider = { emptySet() },
-        shellRunner = ctx.shell,
-    )
+    private suspend fun registry(ctx: ToolContext): ToolRegistry {
+        // 能力包必须传真实值：传空集会绕过状态页里「关掉某个能力包」的意图。
+        val packages = SettingsStore(ctx.appContext).snapshot().enabledPackages
+        return ToolRegistry(
+            appContext = ctx.appContext,
+            backendProvider = { ctx.backend },
+            enabledPackagesProvider = { packages },
+            shellRunner = ctx.shell,
+        )
+    }
 
     /**
      * submit 时的单步预检：未知参数白名单 → SchemaGuard → `tool.validate()` → PathGuard →
@@ -520,12 +566,20 @@ object PlanTool : MimirTool {
     }
 
     /**
-     * 整份清单指纹：每步先取 `ApprovalGate.fingerprint(tool, arguments)`（工具名 + 去 confirm
-     * 后的参数摘要），排序后拼接再取 sha256。步骤顺序不影响指纹，每步参数内容绑定指纹。
+     * 整份清单指纹：`plan_id` + 每步（序号、工具名、参数摘要、被操作对象摘要）逐行拼接后取
+     * sha256。顺序敏感 —— 同一批步骤换个顺序是另一份清单、另一枚令牌；对象摘要进指纹，
+     * 审批时看到的 APK / 文件状态也被绑进令牌。
      */
-    private fun fingerprint(steps: List<Step>): String {
-        val digests = steps.map { ApprovalGate.fingerprint(it.tool, it.args) }.sorted()
-        return ApprovalBinding.sha256Hex(digests.joinToString("\n").toByteArray())
+    private fun fingerprint(planId: String, steps: List<Step>): String {
+        val body = buildString {
+            append(planId).append('\n')
+            steps.forEachIndexed { index, step ->
+                append(index).append('|').append(step.tool).append('|')
+                append(ApprovalGate.fingerprint(step.tool, step.args, step.targetDigest.orEmpty()))
+                append('\n')
+            }
+        }
+        return ApprovalBinding.sha256Hex(body.toByteArray())
     }
 
     private fun newPlanId(): String {
