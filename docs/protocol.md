@@ -99,8 +99,10 @@ DSH 等客户端探测到双方都有 2026-07-28 后直接进入无状态现代�
 | `server/discover` | 否 | 否（双 era 下也允许 legacy 客户端探测） |
 | `ping` / `tools/list` / `tools/call` / `resources/*` | 是 | 否 |
 
-缺/失效会话返回 HTTP 200 + `-32600`「Missing or invalid Mcp-Session-Id; call initialize first」，
-避免无 body 的 404 让客户端状态机异常。`DELETE /mcp` 真正从会话表删除并记入撤销表，
+缺/失效会话返回 **HTTP 404 + `-32001` Session not found**（body 带 JSON-RPC error 和请求 id）：
+这是 Streamable HTTP 规范定义的「会话不存在」语义，SDK 客户端会清掉本地会话并自动重新
+`initialize`。此前这里回的是 `200 + id:null + -32600`，客户端会把它当成协议错误而不重连，
+App 重启后旧会话失效就会把客户端卡死（0.11.1 修复）。`DELETE /mcp` 直接从会话表删除，
 `/health` 的 `sessions` 只统计 legacy 会话。
 
 ## 安全与传输
@@ -116,4 +118,5 @@ DSH 等客户端探测到双方都有 2026-07-28 后直接进入无状态现代�
 1. 先发一次 `server/discover`，确认 `supportedVersions` 两边有交集、HTTP 200。
 2. 现代请求 400：看错误码——`-32022` 是版本，`-32020` 是头，`-32602` 是 `_meta`。
 3. 现代请求 404 + `-32601`：方法不存在（含已移除的 `ping`）；legacy 下同样错误是 200。
-4. 客户端「连不上」且 curl 手工 `initialize` 正常：先确认它探测到的 discover 没被中间层改坏。
+4. legacy 请求 404 + `-32001`：会话不存在/已过期，重新 `initialize` 即可；客户端应自动重连。
+5. 客户端「连不上」且 curl 手工 `initialize` 正常：先确认它探测到的 discover 没被中间层改坏。

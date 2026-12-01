@@ -58,6 +58,8 @@ object RpcErrorCode {
     const val INTERNAL_ERROR = -32603
 
     /** 现代协议：HTTP 头与请求体不一致（HTTP 400）。 */
+    /** legacy 会话不存在/已失效：HTTP 404，客户端应重新 initialize。 */
+    const val SESSION_NOT_FOUND = -32001
     const val HEADER_MISMATCH = -32020
 
     /** 现代协议：缺少服务端要求的能力（HTTP 400）。 */

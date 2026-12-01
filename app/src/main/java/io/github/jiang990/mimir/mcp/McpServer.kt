@@ -37,7 +37,7 @@ data class McpResult(
  * 其余方法统一 -32601。
  *
  * `initialize` 与 `server/discover` 都在会话检查之前处理（不需要 Mcp-Session-Id），
- * 其余方法必须带有效会话，否则返回 404 交由 HTTP 层翻译。
+ * 其余方法必须带有效会话，否则返回 404 + -32001，客户端应重新 initialize。
  */
 class McpServer(
     private val registry: ToolRegistry,
@@ -105,7 +105,16 @@ class McpServer(
 
         // legacy：除 initialize / server/discover 外都必须带有效会话；失效时按规范返回 404，客户端应重新 initialize
         if (sessionId == null || !sessions.touch(sessionId)) {
-            return McpResult(status = 404, body = null)
+            // 规范：会话不存在 → HTTP 404。带上 JSON-RPC error body，客户端（SDK/DSH）
+            // 才能识别这是「会话失效」并自动重新 initialize，而不是当成协议错误卡死。
+            return McpResult(
+                status = 404,
+                body = errorResponse(
+                    id,
+                    RpcErrorCode.SESSION_NOT_FOUND,
+                    "会话不存在或已失效，请重新 initialize",
+                ).toString(),
+            )
         }
 
         val result = try {

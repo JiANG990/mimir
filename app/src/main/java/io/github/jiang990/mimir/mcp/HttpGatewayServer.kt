@@ -380,8 +380,6 @@ class HttpGatewayServer(
         true
     }.getOrDefault(false)
 
-    /** 被 `DELETE /mcp` 终止的会话 id → 撤销时刻；按会话 TTL 过期回收。 */
-    private val revokedSessions = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** 连接处理线程池：核心 0、上限 MAX_CONNECTIONS、空闲 30s 回收。 */
     private val connectionPool = java.util.concurrent.ThreadPoolExecutor(
@@ -745,14 +743,6 @@ class HttpGatewayServer(
         }
         rateLimiter.clearFailures(ip)
 
-        // 客户端已用 DELETE /mcp 终止的会话：与「会话缺失/失效」同样处理，避免复活
-        val requestSessionId = request.headers["mcp-session-id"]?.trim()
-        if (requestSessionId != null && isRevokedSession(requestSessionId)) {
-            val terminatedBody = """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session terminated by client (DELETE /mcp)"}}"""
-            respond(output, 200, terminatedBody)
-            return
-        }
-
         val result = try {
             runBlocking { mcp.handle(request.body, request.headers["mcp-session-id"], ip, request.headers) }
         } catch (t: Throwable) {
@@ -763,12 +753,8 @@ class HttpGatewayServer(
 
         // 先更新计数再写响应：initialize 建会话后状态页立即可见（respond 内部吞异常）
         GatewayState.sessionCount.value = sessions.count()
-        // 缺/失效 session：按 MCP 规范回 200 + JSON-RPC error，避免无 body 的 404 让客户端/状态机异常
-        if (result.status == 404 && result.body == null) {
-            val errorBody = """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Missing or invalid Mcp-Session-Id; call initialize first"}}"""
-            respond(output, 200, errorBody)
-            return
-        }
+        // 缺/失效 session：HTTP 404 + JSON-RPC -32001（规范定义的会话失效），
+        // 客户端据此重新 initialize；以前回 200 + id:null 会被客户端判成协议错误卡死。
         val extra = result.newSessionId
             ?.let { listOf(JsonRpc.SESSION_HEADER to it) }
             ?: emptyList()
@@ -782,10 +768,8 @@ class HttpGatewayServer(
     /**
      * `DELETE /mcp`：按 MCP 2025-06-18 终止指定会话。
      *
-     * [SessionStore] 目前只暴露 create/touch/count/clear，没有「删单个 id」的入口；
-     * 本类不改其他文件，所以用进程内的撤销表 [revokedSessions] 记录被终止的 id，
-     * 后续带同一 `Mcp-Session-Id` 的请求会像失效会话一样被拒绝。
-     * 撤销项按会话 TTL（30 分钟）过期回收，避免无限增长。
+     * 直接调用 [SessionStore.remove] 删会话；之后带同一 `Mcp-Session-Id` 的请求
+     * 会像失效会话一样拿到 HTTP 404 + -32001，客户端应重新 initialize。
      */
     private fun handleDeleteSession(ip: String, request: HttpRequest, output: OutputStream) {
         if (!whitelistProvider().allows(ip)) {
@@ -814,10 +798,8 @@ class HttpGatewayServer(
             )
             return
         }
-        // 真正从会话表里删掉（以前只写撤销表，/health 的计数在 TTL 内仍含该会话），
-        // 撤销表保留作纵深防御：万一同一个 id 又被重建，也不会被旧客户端继续用。
+        // 真正从会话表里删掉：之后同一 id 的请求会拿到 404 + -32001，客户端重新 initialize。
         sessions.remove(sessionId)
-        revokeSession(sessionId)
         GatewayState.sessionCount.value = sessions.count()
         LogBus.info("客户端终止会话 ${sessionId.take(8)}…（DELETE /mcp）", sourceIp = ip)
         respond(
@@ -873,17 +855,6 @@ class HttpGatewayServer(
             body = """{"code":"not_found","error":${jsonQuote("未知接口：$method $path")}}""",
             contentType = JSON_UTF8,
         )
-    }
-
-    private fun revokeSession(sessionId: String) {
-        val now = System.currentTimeMillis()
-        revokedSessions.entries.removeIf { now - it.value > SESSION_TTL_MS }
-        revokedSessions[sessionId] = now
-    }
-
-    private fun isRevokedSession(sessionId: String): Boolean {
-        val revokedAt = revokedSessions[sessionId] ?: return false
-        return System.currentTimeMillis() - revokedAt <= SESSION_TTL_MS
     }
 
     /** 最小的 JSON 字符串转义：错误信息里可能带引号、换行或控制字符。 */
@@ -1096,8 +1067,6 @@ class HttpGatewayServer(
         /** chunked 的 chunk 大小行/trailer 行长度上限，防止恶意超长行。 */
         private const val MAX_CHUNK_LINE_BYTES = 8 * 1024
 
-        /** 会话撤销记录的存活时间，与会话表默认 TTL 一致。 */
-        private const val SESSION_TTL_MS = 30 * 60_000L
 
         private const val JSON_UTF8 = "application/json; charset=utf-8"
 
