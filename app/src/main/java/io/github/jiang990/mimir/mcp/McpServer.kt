@@ -142,7 +142,7 @@ class McpServer(
         }
     }
 
-    /** 只暴露一个资源：`mimir://self` —— Mimir 对自身的完整陈述。 */
+    /** 只读资源：`mimir://self`（自身状态）、`mimir://policy`（批准策略）、`mimir://plan-audit`（plan 审计）。 */
     private fun listResources(): JsonElement = buildJsonObject {
         put("resources", buildJsonArray {
             add(buildJsonObject {
@@ -165,6 +165,17 @@ class McpServer(
                 )
                 put("mimeType", "application/json")
             })
+            add(buildJsonObject {
+                put("uri", PLAN_AUDIT_URI)
+                put("name", "plan-audit")
+                put("title", "plan 计划授权审计")
+                put(
+                    "description",
+                    "最近 100 条 plan submit / apply / apply_blocked 的落盘审计（JSONL 文件尾部，" +
+                        "含来源 IP、每步参数摘要与执行结果）；只读，审计是事后追溯而非人类在环",
+                )
+                put("mimeType", "application/json")
+            })
         })
     }
 
@@ -174,12 +185,13 @@ class McpServer(
         val text = when (uri) {
             SELF_URI -> registry.selfReport().toString()
             POLICY_URI -> POLICY_TEXT
+            PLAN_AUDIT_URI -> registry.planAuditResource()
             else -> throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
         }
         return buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
-                    put("uri", SELF_URI)
+                    put("uri", uri)
                     put("mimeType", "application/json")
                     put("text", text)
                 })
@@ -190,6 +202,7 @@ class McpServer(
     private companion object {
         const val SELF_URI = "mimir://self"
         const val POLICY_URI = "mimir://policy"
+        const val PLAN_AUDIT_URI = "mimir://plan-audit"
 
         /** 批准策略的机器可读陈述；唯一事实来源仍是 tools/ApprovalPolicy.kt。 */
         private val POLICY_TEXT: String = buildJsonObject {

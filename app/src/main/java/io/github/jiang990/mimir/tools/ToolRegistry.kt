@@ -10,12 +10,14 @@ import io.github.jiang990.mimir.log.LogLevel
 import io.github.jiang990.mimir.privilege.Level
 import io.github.jiang990.mimir.privilege.PrivBackend
 import io.github.jiang990.mimir.privilege.RestrictedBackend
+import io.github.jiang990.mimir.runtime.PlanAudit
 import io.github.jiang990.mimir.security.Redactor
 import io.github.jiang990.mimir.shell.ShellRunner
 import io.github.jiang990.mimir.state.GatewayState
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.JsonArray
@@ -62,6 +64,39 @@ class ToolRegistry(
             put("run_history", io.github.jiang990.mimir.runtime.RunHistory.summary(appContext))
             put("process_death", ProcessDeathProbe.collect(shellRunner, appContext))
         }
+    }
+
+    /**
+     * `mimir://plan-audit`：最近 [limit] 条 plan 落盘审计。
+     *
+     * 文件格式与上限见 [PlanAudit]；这里只读，每一行原样解析成 JSON 放进 `entries`，
+     * 坏行（手工改坏/写了一半）退化成字符串而不是让整个资源读取失败。
+     */
+    suspend fun planAuditResource(limit: Int = 100): String {
+        val n = limit.coerceIn(1, PlanAudit.MAX_TAIL_LINES)
+        // 多读一条用于判断「还有更早的记录」；tail 内部会再按 MAX_TAIL_LINES 收敛
+        val raw = PlanAudit.tail(appContext, n + 1)
+        val truncated = raw.size > n
+        val lines = if (truncated) raw.takeLast(n) else raw
+        return buildJsonObject {
+            put("file", "filesDir/${PlanAudit.FILE_NAME}")
+            put("count", lines.size)
+            put("limit", n)
+            put("truncated", truncated)
+            put("entries", buildJsonArray {
+                lines.forEach { line ->
+                    add(
+                        runCatching { Json.parseToJsonElement(line) }.getOrNull()
+                            ?: JsonPrimitive(line),
+                    )
+                }
+            })
+            put(
+                "note",
+                "按写入顺序返回最近 $n 条；truncated=true 表示本响应只含最近 $n 条，" +
+                    "更早的记录仍在文件中（文件上限 256 KiB、约 200 行）。审计是事后追溯，不是人类在环。",
+            )
+        }.toString()
     }
 
     /** 全部工具（含占位），UI 能力页与后续里程碑共用。 */
@@ -212,7 +247,7 @@ class ToolRegistry(
             } else {
                 requestedAction
             }
-            val approvalCtx = ToolContext(appContext, backend, shellRunner)
+            val approvalCtx = ToolContext(appContext, backend, shellRunner, sourceIp)
             // 审批必须绑定「被操作对象」：只摘要参数时，同一组参数在对象被替换后依然通过。
             // 目前只有 update install 有实体对象（缓存里的 APK），其余工具返回 null。
             val artifact = if (tool.name == "update") {
@@ -500,7 +535,7 @@ class ToolRegistry(
             )
         }
         prechecks(tool, args, backend, sourceIp)?.let { return it }
-        val ctx = ToolContext(appContext, backend, shellRunner)
+        val ctx = ToolContext(appContext, backend, shellRunner, sourceIp)
         // submit 之后设备状态可能已变化（undo 撤销点前提、文件是否存在），执行前再预检一次；
         // preflight 不通过时不执行、不消耗撤销点，与 call() 的时序一致。
         UndoStore.preflight(ctx, tool, args)?.let { return ToolResult.error(it) }
@@ -532,7 +567,7 @@ class ToolRegistry(
         sourceIp: String?,
         auditTag: String = "",
     ): ToolResult {
-        val toolCtx = ToolContext(appContext, backend, shellRunner)
+        val toolCtx = ToolContext(appContext, backend, shellRunner, sourceIp)
         // 事务性：执行前落快照。拿不到快照也要让调用方知道「这一步没有退路」。
         // 只读工具没有副作用，既不需要快照，也不该在响应里塞 reversible 字段
         val snapshot = if (!tool.mutating(args)) {

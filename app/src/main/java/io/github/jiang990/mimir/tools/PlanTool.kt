@@ -3,10 +3,12 @@ package io.github.jiang990.mimir.tools
 import io.github.jiang990.mimir.log.LogBus
 import io.github.jiang990.mimir.mcp.stringOrNull
 import io.github.jiang990.mimir.privilege.Cap
+import io.github.jiang990.mimir.runtime.PlanAudit
 import io.github.jiang990.mimir.settings.SettingsStore
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -273,6 +275,33 @@ object PlanTool : MimirTool {
             createdAt = System.currentTimeMillis(),
         )
         LogBus.info("plan 已签发（未执行）：plan_id=$planId steps=${steps.size}", null, name)
+        // 落盘审计：签发了什么清单、从哪个来源 IP、每步将执行什么（参数已脱敏/截断）
+        PlanAudit.record(
+            ctx.appContext,
+            buildJsonObject {
+                put("event", "submit")
+                put("ts", System.currentTimeMillis())
+                put("plan_id", planId)
+                put("source_ip", ctx.sourceIp?.let { JsonPrimitive(it) } ?: JsonNull)
+                put("steps_count", steps.size)
+                put("action", action)
+                put("steps", buildJsonArray {
+                    steps.forEachIndexed { index, step ->
+                        add(
+                            buildJsonObject {
+                                put("index", index)
+                                put("tool", step.tool)
+                                put("arguments", ApprovalBinding.sanitized(step.args))
+                                put(
+                                    "target_digest",
+                                    step.targetDigest?.let { JsonPrimitive(it) } ?: JsonNull,
+                                )
+                            },
+                        )
+                    }
+                })
+            },
+        )
 
         val note = args.stringOrNull("note")
         return ToolResult.error(
@@ -321,6 +350,7 @@ object PlanTool : MimirTool {
             { put("plan_id", planId) },
         )
         if (record.state != "submitted") {
+            auditBlocked(ctx, planId, "plan_not_pending")
             return fail(
                 "plan_not_pending",
                 "这个计划已经进入 ${record.state}，不能再次 apply；请重新 submit 一份新清单",
@@ -344,6 +374,7 @@ object PlanTool : MimirTool {
                 record.state = "aborted"
                 record.stopReason = "plan_changed"
                 LogBus.warn("plan 清单指纹不一致，已放弃：plan_id=$planId", null, name)
+                auditBlocked(ctx, planId, "plan_changed")
                 return fail(
                     "plan_changed",
                     "计划清单与签发令牌时不一致，本次不执行任何一步",
@@ -358,6 +389,7 @@ object PlanTool : MimirTool {
                 // 沿用高危工具的「重发卡片」：把新令牌一起返回，调用方直接改用新令牌重试
                 val retryToken = ApprovalGate.issue(name, nowFingerprint, record.action)
                 LogBus.warn("plan 令牌校验失败，已重新签发：plan_id=$planId / $reason", null, name)
+                auditBlocked(ctx, planId, "plan_token_invalid")
                 return ToolResult.error(
                     buildJsonObject {
                         put("code", "plan_token_invalid")
@@ -418,9 +450,8 @@ object PlanTool : MimirTool {
                                 }.toString(),
                             )
                         } else {
-                            // 注意：这里没有 sourceIp —— MimirTool.call 不携带它，步骤级审计如实留空；
-                            // 本次 plan 调用本身的 sourceIp 仍由 ToolRegistry.call 记录。
-                            registry.executePlanStep(tool, step.args, planId, index, null)
+                            // 步骤级审计沿用本次调用的真实来源 IP（ToolContext 透传）
+                            registry.executePlanStep(tool, step.args, planId, index, ctx.sourceIp)
                         }
                     }
                     results += stepResult(index, step, result)
@@ -468,6 +499,29 @@ object PlanTool : MimirTool {
                 "plan 结束：plan_id=$planId status=${record.state} completed=$completed/${record.steps.size}",
                 null,
                 name,
+            )
+            // 落盘审计：apply 的终态与每一步摘要（含真实来源 IP）
+            PlanAudit.record(
+                ctx.appContext,
+                buildJsonObject {
+                    put("event", "apply")
+                    put("ts", System.currentTimeMillis())
+                    put("plan_id", planId)
+                    put("source_ip", ctx.sourceIp?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("status", record.state)
+                    put("completed_steps", completed)
+                    put("steps_count", record.steps.size)
+                    put("stopped_at", stoppedAt?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put(
+                        "stop_reason",
+                        stopReason?.let {
+                            JsonPrimitive(
+                                truncate(io.github.jiang990.mimir.security.Redactor.sanitizeText(it), 200),
+                            )
+                        } ?: JsonNull,
+                    )
+                    put("results", buildJsonArray { results.forEach { add(auditResult(it)) } })
+                },
             )
 
             val payload = buildJsonObject {
@@ -607,6 +661,40 @@ object PlanTool : MimirTool {
                 extra()
             }.toString(),
         )
+
+    /** apply 被挡下时记一条：调用方拿到的拒绝也要有落盘痕迹。 */
+    private suspend fun auditBlocked(ctx: ToolContext, planId: String, code: String) {
+        PlanAudit.record(
+            ctx.appContext,
+            buildJsonObject {
+                put("event", "apply_blocked")
+                put("ts", System.currentTimeMillis())
+                put("plan_id", planId)
+                put("source_ip", ctx.sourceIp?.let { JsonPrimitive(it) } ?: JsonNull)
+                put("code", code)
+            },
+        )
+    }
+
+    /** 审计里的单步结果：只留 index / tool / ok / summary（summary 再截断一次）。 */
+    private fun auditResult(result: JsonObject): JsonObject = buildJsonObject {
+        result["index"]?.let { put("index", it) }
+        put("tool", result.stringOrNull("tool").orEmpty())
+        put("ok", (result["ok"] as? JsonPrimitive)?.content?.toBoolean() ?: false)
+        // 审计是长期落盘文件：摘要先过一遍脱敏再截断，避免把 token/password 类内容存到磁盘上
+        put(
+            "summary",
+            truncate(
+                io.github.jiang990.mimir.security.Redactor.sanitizeText(
+                    result.stringOrNull("summary").orEmpty(),
+                ),
+                SUMMARY_CHARS,
+            ),
+        )
+    }
+
+    private fun truncate(text: String, maxChars: Int): String =
+        if (text.length <= maxChars) text else text.take(maxChars) + "…"
 
     private fun stepResult(index: Int, step: Step, result: ToolResult): JsonObject = buildJsonObject {
         put("index", index)

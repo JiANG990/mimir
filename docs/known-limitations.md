@@ -32,4 +32,12 @@
 - `plan_id`、各步进度只存在进程内，网关重启即失效（令牌最长 5 分钟）。
 - 清单里的每一步都绑定「被操作对象」：`update` 绑缓存 APK 的摘要，`file` write/delete 绑路径+存在性+大小。执行该步前会重算比对，审批之后被替换的目标返回 `target_changed` / `update_artifact_changed` 并中止。
 - 整份计划 115 s 总时长上限处被切断的那一步，结果里标记为 `state=unknown`（`code=plan_step_interrupted`）：它可能已经产生了副作用，重试前请先核对设备状态。
-- 步骤的审计记录里 `sourceIp` 为空，无法按来源地址回溯是哪个客户端发起的计划。
+
+## `plan` 审计是事后追溯，不是人类在环
+
+`plan` 的 `submit` / `apply`（以及被 `plan_changed` / `plan_token_invalid` / `plan_not_pending` 挡下的 `apply_blocked`）会写一条落盘审计：
+
+- 位置：应用私有目录 `filesDir/plan_audit.jsonl`，每行一条 JSON（JSONL 追加写）；参数摘要使用与审批卡片相同的脱敏/截断规则，**不记录 confirm 令牌原文**。
+- 上限：文件超过 256 KiB 时自动裁剪为最后约 200 行——审计用于近期追溯，不是长期取证归档，更早的记录会被丢弃。
+- 查询：只读资源 `mimir://plan-audit`（`resources/read`）返回最近 100 条，附 `count` / `truncated`；`truncated=true` 只表示本次响应截到 100 条，更早记录仍在文件里。
+- 语义边界：审计是**事后追溯**，不是「人类在环」。落盘只证明某个来源 IP 在某个时刻发起了什么计划、执行结果如何；它不阻止自批准，也不能作为「有人看过并批准」的证据。

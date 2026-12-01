@@ -61,11 +61,17 @@ class ToolResult(val text: String, val isError: Boolean = false) {
     }
 }
 
-/** 工具执行上下文：由 [ToolRegistry] 在调用时构建，工具不持有后端引用。 */
+/**
+ * 工具执行上下文：由 [ToolRegistry] 在调用时构建，工具不持有后端引用。
+ *
+ * @param sourceIp 调用来源地址（`ToolRegistry.call` / `executePlanStep` 透传）；
+ *   `plan` 的落盘审计用它记录每份计划/每一步是谁发起的。非 MCP 路径可为 null。
+ */
 class ToolContext(
     val appContext: Context,
     val backend: PrivBackend,
     val shell: ShellRunner,
+    val sourceIp: String? = null,
 )
 
 /**
