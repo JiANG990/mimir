@@ -4,7 +4,7 @@
 
 > 本项目由 AI 编写与维护。代码、文档、提交记录与发布产物均由 AI 参与产出，人类负责提需求、评审与真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
-当前版本 **0.10.1**（快照 `versionCode 68`）。协议为 MCP `2025-06-18`（会话式），Streamable HTTP，端点 `POST /mcp`；同时应答 2026-07-28 修订的 `server/discover` 探测，让新协议客户端自动回退到 `initialize`。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与探测见 [docs/protocol.md](docs/protocol.md)。
+当前版本 **0.11.0**（`versionCode 103`）。同时支持 MCP `2026-07-28`（现代、无状态）与 `2025-06-18`（legacy、会话式），Streamable HTTP，端点 `POST /mcp`；现代客户端由 `server/discover` 自动协商，不再需要 `initialize` 会话。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与请求头规则见 [docs/protocol.md](docs/protocol.md)。
 
 ## 特性
 
@@ -60,29 +60,30 @@ adb install -r mimir-debug.apk
 
 ### 5. curl 自检
 
-```bash
-# initialize：响应头返回 Mcp-Session-Id
-curl -i -s http://127.0.0.1:8848/mcp \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer <token>' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+现代协议（2026-07-28，无状态）：每个请求在 `params._meta` 里带 `protocolVersion`，并带齐
+`MCP-Protocol-Version` / `Mcp-Method`（`tools/call`、`resources/read` 还要 `Mcp-Name`）三个头。
 
-# tools/list
+```bash
+# server/discover：无会话，返回 supportedVersions 与 capabilities
 curl -s http://127.0.0.1:8848/mcp \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
-  -H 'Mcp-Session-Id: <sid>' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
 
 # tools/call
 curl -s http://127.0.0.1:8848/mcp \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
-  -H 'Mcp-Session-Id: <sid>' \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"shell_ro","arguments":{"cmd":"id"}}}'
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: clock' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"clock","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
 ```
 
-`notifications/initialized` 返回 HTTP 202 空 body；`DELETE /mcp` 结束会话；会话过期或已删除返回 404，客户端应重新 `initialize`。`GET /health` 不需要令牌，用于探活。
+legacy 客户端仍可走 `initialize`：响应头返回 `Mcp-Session-Id`，后续请求回填该头，`DELETE /mcp` 结束会话。
+`notifications/initialized` 返回 HTTP 202 空 body；`GET /mcp` 在现代规范下返回 405。
 
 ## 工具一览
 

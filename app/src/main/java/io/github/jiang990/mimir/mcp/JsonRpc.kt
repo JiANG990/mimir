@@ -14,32 +14,39 @@ import kotlinx.serialization.json.putJsonObject
 object JsonRpc {
     const val VERSION = "2.0"
 
-    /**
-     * 端到端真正支持的最新协议版本。
-     *
-     * 为什么不是 2026-07-28：`server/discover` 探测已支持，但 2026 现代 era 的**会话模型**
-     * （无状态请求 + per-request `_meta` 信封）尚未实现。若在这里广告 2026-07-28，新版
-     * 客户端会走现代路径、不再 `initialize`、也不建会话，其后的 `tools/list` 仍会因缺
-     * `Mcp-Session-Id` 被拒——表现为「连上了但一用就断」。
-     *
-     * 因此当前只广告 2025-06-18：新版客户端探测后判定无现代交集，按 SDK 自带 fallback
-     * 回退到 `initialize` 握手，拿到会话后所有现有能力可用。
-     */
-    const val PROTOCOL_VERSION = "2025-06-18"
+    /** 现代（无状态）era 的协议版本：2026-07-28 修订，已端到端支持。 */
+    const val MODERN_PROTOCOL_VERSION = "2026-07-28"
+
+    /** 传统（会话式）era 的协议版本：initialize 握手 + Mcp-Session-Id。 */
+    const val LEGACY_PROTOCOL_VERSION = "2025-06-18"
 
     /**
-     * 服务端支持的协议版本，新的在前；`initialize` 的版本协商与 `server/discover` 的
-     * supportedVersions 都以此为唯一事实来源。
+     * 默认协商版本；`initialize` 收到不支持的版本时回退到它。
      *
-     * 保留 2025-06-18 而不是只留最新版：老客户端（`@modelcontextprotocol/client` 2.x 之前的
-     * 版本，以及只认 initialize 握手的实现）只会走 initialize 并要求这个版本。
-     *
-     * 只列「端到端真能跑」的版本。等 2026 现代 era 实现（B）后，在这里加 `"2026-07-28"`
-     * 并把 [PROTOCOL_VERSION] 改过去即可，协商与 discover 会自动跟随。
+     * 双 era：本服务同一端点同时服务现代无状态请求（带 `params._meta` 信封）与
+     * legacy 会话请求（`initialize` 握手），所以 [SUPPORTED_PROTOCOL_VERSIONS] 两版都列。
      */
-    val SUPPORTED_PROTOCOL_VERSIONS: List<String> = listOf(PROTOCOL_VERSION)
+    const val PROTOCOL_VERSION = MODERN_PROTOCOL_VERSION
+
+    /** 服务端支持的协议版本，新的在前；`server/discover` 的 supportedVersions 取材于此。 */
+    val SUPPORTED_PROTOCOL_VERSIONS: List<String> =
+        listOf(MODERN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION)
 
     const val SESSION_HEADER = "Mcp-Session-Id"
+
+    /** 现代 Streamable HTTP 的请求头（名字大小写不敏感；代码里统一按小写取）。 */
+    const val PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
+    const val METHOD_HEADER = "Mcp-Method"
+    const val NAME_HEADER = "Mcp-Name"
+
+    /** 现代协议 per-request `params._meta` 保留键。 */
+    const val PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion"
+    const val CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities"
+    const val CLIENT_INFO_META = "io.modelcontextprotocol/clientInfo"
+    const val SERVER_INFO_META = "io.modelcontextprotocol/serverInfo"
+
+    /** 所有 result 必带的 resultType；本服务不产生 input_required（审批走 confirm token）。 */
+    const val RESULT_TYPE_COMPLETE = "complete"
 }
 
 /** 仅使用 design.md §3 错误码表里约定的 code。 */
@@ -49,6 +56,15 @@ object RpcErrorCode {
     const val METHOD_NOT_FOUND = -32601
     const val INVALID_PARAMS = -32602
     const val INTERNAL_ERROR = -32603
+
+    /** 现代协议：HTTP 头与请求体不一致（HTTP 400）。 */
+    const val HEADER_MISMATCH = -32020
+
+    /** 现代协议：缺少服务端要求的能力（HTTP 400）。 */
+    const val MISSING_REQUIRED_CLIENT_CAPABILITY = -32021
+
+    /** 现代协议：协议版本不支持，data 里给出 supported/requested（HTTP 400）。 */
+    const val UNSUPPORTED_PROTOCOL_VERSION = -32022
 }
 
 val mcpJson: Json = Json {

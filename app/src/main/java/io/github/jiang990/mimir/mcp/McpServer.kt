@@ -45,7 +45,12 @@ class McpServer(
     private val serverVersion: String,
 ) {
 
-    suspend fun handle(body: String, sessionId: String?, sourceIp: String?): McpResult {
+    suspend fun handle(
+        body: String,
+        sessionId: String?,
+        sourceIp: String?,
+        headers: Map<String, String> = emptyMap(),
+    ): McpResult {
         val root = runCatching { mcpJson.parseToJsonElement(body) }.getOrNull() as? JsonObject
             ?: return McpResult(
                 status = 200,
@@ -67,11 +72,19 @@ class McpServer(
             return McpResult(status = 202, body = null)
         }
 
+        val params = root["params"] as? JsonObject ?: JsonObject(emptyMap())
+        val meta = params["_meta"] as? JsonObject
+        val modernVersion = meta?.stringOrNull(JsonRpc.PROTOCOL_VERSION_META)
+
+        // era 判定（versioning.md）：带现代 `_meta` 信封的请求走无状态现代路径；
+        // 其余（含 legacy 客户端的 initialize）走会话式 legacy 路径。
+        if (modernVersion != null) {
+            return handleModern(id, method, params, meta, modernVersion, headers, sourceIp)
+        }
+
         // 会话免检方法：initialize 与 server/discover 都不需要 Mcp-Session-Id。
-        // server/discover 是 2026-07-28 新协议的握手探测（客户端连接的第一步），
-        // 只返回能力清单，**不建会话**；只有 initialize 才建。
+        // 双 era 下 server/discover 也允许无会话调用（legacy 探测接口）。
         if (method == "initialize" || method == "server/discover") {
-            val params = root["params"] as? JsonObject ?: JsonObject(emptyMap())
             val result = if (method == "initialize") {
                 initializeResult(negotiateProtocolVersion(params.stringOrNull("protocolVersion")))
             } else {
@@ -85,17 +98,16 @@ class McpServer(
             }
             return McpResult(
                 status = 200,
-                body = successResponse(id, result).toString(),
+                body = successResponse(id, withResultEnvelope(result)).toString(),
                 newSessionId = newSession,
             )
         }
 
-        // 除 initialize / server/discover 外都必须带有效会话；失效时按 MCP 规范返回 404，客户端应重新 initialize
+        // legacy：除 initialize / server/discover 外都必须带有效会话；失效时按规范返回 404，客户端应重新 initialize
         if (sessionId == null || !sessions.touch(sessionId)) {
             return McpResult(status = 404, body = null)
         }
 
-        val params = root["params"] as? JsonObject ?: JsonObject(emptyMap())
         val result = try {
             dispatch(method, params, sourceIp)
         } catch (e: McpRpcException) {
@@ -110,7 +122,139 @@ class McpServer(
                 ).toString(),
             )
         }
-        return McpResult(status = 200, body = successResponse(id, result).toString())
+        return McpResult(status = 200, body = successResponse(id, withResultEnvelope(result)).toString())
+    }
+
+    /**
+     * 现代无状态路径（2026-07-28）：逐请求校验 `_meta` 与 HTTP 头，不建会话、不碰会话表。
+     *
+     * 错误码与 HTTP 状态按规范固定：版本不支持 `-32022` + 400；`_meta` 缺必填 `-32602` + 400；
+     * 头不符 `-32020` + 400；未实现的方法 `-32601` + **404**。
+     */
+    private suspend fun handleModern(
+        id: JsonElement,
+        method: String,
+        params: JsonObject,
+        meta: JsonObject?,
+        protocolVersion: String,
+        headers: Map<String, String>,
+        sourceIp: String?,
+    ): McpResult {
+        if (protocolVersion !in JsonRpc.SUPPORTED_PROTOCOL_VERSIONS) {
+            return McpResult(
+                status = 400,
+                body = errorResponse(
+                    id,
+                    RpcErrorCode.UNSUPPORTED_PROTOCOL_VERSION,
+                    "Unsupported protocol version",
+                    buildJsonObject {
+                        put("supported", protocolVersionArray())
+                        put("requested", protocolVersion)
+                    },
+                ).toString(),
+            )
+        }
+        if (meta?.get(JsonRpc.CLIENT_CAPABILITIES_META) !is JsonObject) {
+            return McpResult(
+                status = 400,
+                body = errorResponse(
+                    id,
+                    RpcErrorCode.INVALID_PARAMS,
+                    "缺少或非法的 params._meta[${JsonRpc.CLIENT_CAPABILITIES_META}]",
+                ).toString(),
+            )
+        }
+
+        headerMismatch(id, method, params, protocolVersion, headers)?.let { return it }
+
+        val result = try {
+            dispatch(method, params, sourceIp)
+        } catch (e: McpRpcException) {
+            val status = if (e.code == RpcErrorCode.METHOD_NOT_FOUND) 404 else 200
+            return McpResult(status = status, body = errorResponse(id, e.code, e.message).toString())
+        } catch (t: Throwable) {
+            return McpResult(
+                status = 200,
+                body = errorResponse(
+                    id,
+                    RpcErrorCode.INTERNAL_ERROR,
+                    "内部异常：${t.message ?: t.javaClass.simpleName}",
+                ).toString(),
+            )
+        }
+        return McpResult(status = 200, body = successResponse(id, withResultEnvelope(result)).toString())
+    }
+
+    /**
+     * Streamable HTTP 头校验（2026-07-28）：`MCP-Protocol-Version` 与 `Mcp-Method` 必带，
+     * tools/call、resources/read、prompts/get 还要求 `Mcp-Name`。任一缺失/不符/非法 → 400 + -32020。
+     */
+    private fun headerMismatch(
+        id: JsonElement,
+        method: String,
+        params: JsonObject,
+        protocolVersion: String,
+        headers: Map<String, String>,
+    ): McpResult? {
+        val headerVersion = headers[JsonRpc.PROTOCOL_VERSION_HEADER.lowercase()]
+        if (headerVersion != protocolVersion) {
+            return headerMismatchResult(id, "MCP-Protocol-Version", headerVersion, protocolVersion)
+        }
+        val headerMethod = headers[JsonRpc.METHOD_HEADER.lowercase()]
+        if (headerMethod != method) {
+            return headerMismatchResult(id, "Mcp-Method", headerMethod, method)
+        }
+        val expectedName = when (method) {
+            "tools/call" -> params.stringOrNull("name")
+            "resources/read" -> params.stringOrNull("uri")
+            "prompts/get" -> params.stringOrNull("name")
+            else -> null
+        }
+        if (expectedName != null) {
+            val raw = headers[JsonRpc.NAME_HEADER.lowercase()]
+            val decoded = raw?.let { decodeHeaderValue(it) }
+            if (decoded != expectedName) {
+                return headerMismatchResult(id, "Mcp-Name", raw, expectedName)
+            }
+        }
+        return null
+    }
+
+    private fun headerMismatchResult(
+        id: JsonElement,
+        header: String,
+        headerValue: String?,
+        bodyValue: String,
+    ): McpResult {
+        val message = if (headerValue == null) {
+            "Header mismatch: missing $header header (body value '$bodyValue')"
+        } else {
+            "Header mismatch: $header header value '$headerValue' does not match body value '$bodyValue'"
+        }
+        return McpResult(status = 400, body = errorResponse(id, RpcErrorCode.HEADER_MISMATCH, message).toString())
+    }
+
+    /** `Mcp-Name` 的 Base64 哨兵：`=?base64?<b64-of-utf8>?=`；非法编码返回 null（按不符处理）。 */
+    private fun decodeHeaderValue(raw: String): String? {
+        val prefix = "=?base64?"
+        val suffix = "?="
+        if (!raw.startsWith(prefix) || !raw.endsWith(suffix) || raw.length < prefix.length + suffix.length) return raw
+        val encoded = raw.substring(prefix.length, raw.length - suffix.length)
+        return runCatching {
+            String(java.util.Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    /** 给每个 result 补 `resultType` 与 `_meta.serverInfo`（两者都是现代规范要求/建议的）。 */
+    private fun withResultEnvelope(result: JsonElement): JsonElement {
+        val obj = result as? JsonObject ?: return result
+        val meta = (obj["_meta"] as? JsonObject) ?: JsonObject(emptyMap())
+        return JsonObject(
+            obj + mapOf(
+                "resultType" to JsonPrimitive(JsonRpc.RESULT_TYPE_COMPLETE),
+                "_meta" to JsonObject(meta + (JsonRpc.SERVER_INFO_META to serverInfo())),
+            )
+        )
     }
 
     private suspend fun dispatch(method: String, params: JsonObject, sourceIp: String?): JsonElement =
@@ -118,10 +262,10 @@ class McpServer(
             "ping" -> buildJsonObject { }
             // 客户端也可能在已建会话后再调 discover（SDK 的公开 discover() 方法），同样应答
             "server/discover" -> discoverResult()
-            "tools/list" -> registry.listTools(params)
+            "tools/list" -> withCacheFields(registry.listTools(params))
             "tools/call" -> callTool(params, sourceIp)
-            "resources/list" -> listResources()
-            "resources/read" -> readResource(params)
+            "resources/list" -> withCacheFields(listResources())
+            "resources/read" -> withCacheFields(readResource(params))
             else -> throw McpRpcException(RpcErrorCode.METHOD_NOT_FOUND, "未实现的方法：$method")
         }
 
@@ -286,7 +430,7 @@ class McpServer(
 
     /** 服务的 instructions；`initialize` 与 `server/discover` 共用同一份。 */
     private fun instructions(): String =
-        "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。" +
+        "Android 整机 MCP 网关；同时支持 2026-07-28 无状态协议与 2025-06-18 会话协议（现代请求走参数里的 _meta 信封，legacy 请求带 Mcp-Session-Id）。" +
             "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。" +
             "并发能力（三个数不要混用）：① 最多同时处理 ${HttpGatewayServer.MAX_CONNECTIONS} 个 MCP 请求（连接级，排队队列为无，超出直接拒绝）；" +
             "② shell 命令最多同时执行 ${ShellRunner.MAX_CONCURRENCY} 条，任何一个走特权 shell 的工具调用都占一个槽位，" +
@@ -294,36 +438,33 @@ class McpServer(
             "③ 单次工具调用超时 ${ToolRegistry.TOOL_TIMEOUT_MS}ms。机器可读版本见 mimir://self 的 limits 段。"
 
     /**
-     * `server/discover`（2026-07-28 修订引入的握手探测）：客户端连接时第一步调用、不带会话，
-     * 用来在不建会话的情况下拿到支持的协议版本与能力清单。
+     * `server/discover`（2026-07-28 必备方法）：客户端连接的第一步，无会话、无副作用。
      *
-     * `supportedVersions` **故意只列 2025-06-18**：现代 era 的会话语义尚未实现，广告 2026-07-28
-     * 会让客户端进入无会话路径，随后的 `tools/list` 仍会被 404。只列 2025-06-18 时，新版 SDK 判定
-     * 无现代交集，按自身 fallback 回退到 `initialize` 握手（这是 A 方案，也是将来 B 落地前的兜底）。
-     *
-     * 字段尽量宽容，让不同小版本的 SDK 都能解析：
-     * - `supportedVersions`：2.2.0 SDK 的 DiscoverResultSchema 真正解析的字段（必需）；
-     * - `protocolVersion` / `supportedProtocolVersions` / `protocolVersions`：别名，兼容更宽松或更老口径的客户端；
-     * - `serverInfo`：顶层 + `_meta["io.modelcontextprotocol/serverInfo"]`（规范 SHOULD，SDK 从 `_meta` 取）；
-     * - `capabilities` / `instructions`：与 `initialize` 完全同一份。
+     * 双 era 下它对现代与 legacy 客户端都可用；现代客户端据此判定 era，legacy 客户端
+     * （旧 SDK 不会调它）不受影响。
      */
     private fun discoverResult(): JsonObject = buildJsonObject {
-        put("protocolVersion", JsonRpc.PROTOCOL_VERSION)
         put("supportedVersions", protocolVersionArray())
-        put("supportedProtocolVersions", protocolVersionArray())
-        put("protocolVersions", protocolVersionArray())
         put("capabilities", capabilities())
-        putJsonObject("serverInfo") {
-            put("name", "mimir")
-            put("version", serverVersion)
-        }
-        putJsonObject("_meta") {
-            putJsonObject("io.modelcontextprotocol/serverInfo") {
-                put("name", "mimir")
-                put("version", serverVersion)
-            }
-        }
         put("instructions", instructions())
+        put("ttlMs", 3_600_000)
+        put("cacheScope", "public")
+    }
+
+    /** 现代协议要求 tools/list、resources/list、resources/read 带缓存元数据；0 = 每次重新获取。 */
+    private fun withCacheFields(result: JsonElement): JsonElement {
+        val obj = result as? JsonObject ?: return result
+        return JsonObject(
+            obj + mapOf(
+                "ttlMs" to JsonPrimitive(0),
+                "cacheScope" to JsonPrimitive("private"),
+            )
+        )
+    }
+
+    private fun serverInfo(): JsonObject = buildJsonObject {
+        put("name", "mimir")
+        put("version", serverVersion)
     }
 
     private fun protocolVersionArray() = buildJsonArray {

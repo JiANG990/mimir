@@ -15,7 +15,7 @@
 > - 应用内可检查 GitHub Releases 并直接升级（OTA）。
 > - 下文提到的 M6 ADB、M7 无障碍/录屏、M8 SSE 与 artifact 句柄、M9 BLE 均未开始。
 >
-> 包名：`io.github.jiang990.mimir`。当前实现版本 0.10.1（`versionCode 68`）。
+> 包名：`io.github.jiang990.mimir`。当前实现版本 0.11.0（`versionCode 103`）。
 
 ---
 
@@ -150,12 +150,13 @@
 
 ## 3. 传输与协议
 
-- MCP 版本：`2025-06-18`
-- 传输：Streamable HTTP，端点 `POST /mcp`
-- 响应：`Content-Type: application/json`（v1 不实现 SSE；工具均为短任务，上限 30s）
-- 会话：`initialize` 响应头返回 `Mcp-Session-Id`（UUID），后续请求回填；服务端内存维护
-- 实现方法：`initialize`、`notifications/initialized`、`tools/list`、`tools/call`、`ping`
-- 未实现方法统一 `-32601`
+- MCP 版本：`2026-07-28`（现代、无状态）与 `2025-06-18`（legacy、会话式）双 era
+- 传输：Streamable HTTP，端点 `POST /mcp`；`GET /mcp` 返回 405
+- 响应：`Content-Type: application/json`（不实现 SSE；工具均为短任务，上限 30s）
+- 现代 era：`params._meta` 带 `protocolVersion` / `clientCapabilities`；HTTP 头 `MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name` 必带且与 body 一致；不建会话
+- legacy era：`initialize` 响应头返回 `Mcp-Session-Id`（UUID），后续请求回填；服务端内存维护
+- 实现方法：`server/discover`、`tools/list`、`tools/call`、`resources/list`、`resources/read`（现代）；`initialize`、`notifications/initialized`、`ping`（legacy）
+- 未知/已移除方法：现代路径 HTTP 404 + `-32601`；legacy 路径 HTTP 200 + `-32601`
 
 ### 错误码约定
 | 场景 | HTTP | JSON-RPC code |
@@ -166,6 +167,10 @@
 | 工具不存在 | 200 | `-32602` |
 | 工具执行超时 | 200 | 工具返回 `isError: true` |
 | 内部异常 | 200 | `-32603` |
+| 现代请求版本不支持 | 400 | `-32022` |
+| 现代请求头与 body 不符 | 400 | `-32020` |
+| 现代 `_meta` 缺必填项 | 400 | `-32602` |
+| 现代未知方法 | 404 | `-32601` |
 
 ---
 

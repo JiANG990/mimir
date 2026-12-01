@@ -7,7 +7,7 @@
 
 ## 这是什么
 
-Mimir 是一个独立 Android App。启动后在本机监听一个局域网 HTTP 端口，用 MCP（Model Context Protocol，`2025-06-18`，Streamable HTTP）把整机能力暴露给任意 MCP 客户端：
+Mimir 是一个独立 Android App。启动后在本机监听一个局域网 HTTP 端口，用 MCP（Model Context Protocol，现代 `2026-07-28` 与 legacy `2025-06-18` 双 era，Streamable HTTP）把整机能力暴露给任意 MCP 客户端：
 
 - 执行 shell（Root 或 shell 身份），以及只读的 `shell_ro`
 - 列出 / 安装 / 卸载 / 停用 / 启用应用
@@ -87,9 +87,10 @@ Mimir 补的就是这一段：让 AI 自己完成验证闭环。
 
 ## 传输与协议
 
-- MCP 版本 `2025-06-18`，Streamable HTTP，端点 `POST /mcp`，`DELETE /mcp` 结束会话
-- 实现 `initialize` / `notifications/initialized` / `tools/list` / `tools/call` / `resources/list` / `resources/read` / `ping`
-- `Mcp-Session-Id` 会话 30 分钟过期，最多保留 32 个
+- MCP 版本 `2026-07-28`（无状态）与 `2025-06-18`（会话式）双 era，Streamable HTTP，端点 `POST /mcp`
+- 现代 era：每个请求带 `params._meta` 信封与 `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 头，无会话；legacy era：`initialize` 建会话，`DELETE /mcp` 结束会话
+- 实现 `server/discover` / `tools/list` / `tools/call` / `resources/list` / `resources/read`（现代）；`initialize` / `notifications/initialized` / `ping`（legacy）
+- legacy 会话 30 分钟过期，最多保留 32 个；现代请求不建会话
 - 大结果不内联返回：截图、UI 树、文件都落盘后返回路径与尺寸，避免把几 MB 内容塞进模型上下文
 - 长任务走异步 `job` + 轮询，不做长时间阻塞请求
 
@@ -105,7 +106,7 @@ Kotlin + Jetpack Compose（界面）· 手写 HTTP/1.1 传输（`android.system.
 
 ## 状态
 
-活跃开发中，当前版本 0.10.1。已实现：MCP 传输与会话、三层安全、Root 与 Shizuku 后端、28 个工具、审批与撤销、`SchemaGuard` / `PathPolicy` 统一校验、`selfcheck` 自检、应用内更新。
+活跃开发中，当前版本 0.11.0。已实现：MCP 传输与会话、三层安全、Root 与 Shizuku 后端、28 个工具、审批与撤销、`SchemaGuard` / `PathPolicy` 统一校验、`selfcheck` 自检、应用内更新。
 
 ---
 

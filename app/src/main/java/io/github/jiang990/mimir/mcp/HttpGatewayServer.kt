@@ -476,6 +476,12 @@ class HttpGatewayServer(
             LogBus.info("接入 $ip${if (internal) "（内部探活）" else ""}：${request.method} ${request.path}")
             when {
                 request.method == "GET" && request.path == "/health" -> handleHealth(ip, output)
+                // 现代 Streamable HTTP：GET/DELETE 到 MCP 端点应回 405（不再提供独立 SSE 流）。
+                // 双 era 下带 Mcp-Session-Id 的 DELETE 仍按 legacy 终止会话处理。
+                request.method == "GET" && request.path == "/mcp" -> respondMethodNotAllowed(output, "POST")
+                request.method == "DELETE" && request.path == "/mcp" &&
+                    request.headers[JsonRpc.SESSION_HEADER.lowercase()].isNullOrBlank() ->
+                    respondMethodNotAllowed(output, "POST, DELETE")
                 request.method == "POST" && request.path == "/mcp" -> handleMcp(ip, request, output)
                 request.method == "DELETE" && request.path == "/mcp" -> handleDeleteSession(ip, request, output)
                 else -> respondNotFound(output, request.method, request.path)
@@ -652,6 +658,23 @@ class HttpGatewayServer(
     }
 
     private fun handleMcp(ip: String, request: HttpRequest, output: OutputStream) {
+        if (isOriginForbidden(request)) {
+            LogBus.add(
+                LogEntry(
+                    level = LogLevel.WARN,
+                    sourceIp = ip,
+                    summary = "Origin 非法（疑似 DNS rebinding），返回 403（无 body）",
+                )
+            )
+            respond(output, 403, null)
+            return
+        }
+        val contentType = request.headers["content-type"]
+        if (!contentType.isNullOrBlank() && !contentType.lowercase().contains("application/json")) {
+            LogBus.warn("Content-Type 不支持：$contentType（回 415）", sourceIp = ip)
+            respond(output, 415, """{"code":"unsupported_media_type","error":"MCP 端点只接受 application/json"}""", contentType = JSON_UTF8)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
 
         if (!whitelistProvider().allows(ip)) {
@@ -731,7 +754,7 @@ class HttpGatewayServer(
         }
 
         val result = try {
-            runBlocking { mcp.handle(request.body, request.headers["mcp-session-id"], ip) }
+            runBlocking { mcp.handle(request.body, request.headers["mcp-session-id"], ip, request.headers) }
         } catch (t: Throwable) {
             LogBus.error("MCP 处理异常：${errText(t)}", sourceIp = ip)
             respond(output, 500, null)
@@ -801,6 +824,33 @@ class HttpGatewayServer(
             output = output,
             status = 200,
             body = """{"ok":true,"session":${jsonQuote(sessionId)}}""",
+            contentType = JSON_UTF8,
+        )
+    }
+
+    /** Origin 校验（防 DNS rebinding）：只放行无 Origin、同 Host、或 localhost。 */
+    private fun isOriginForbidden(request: HttpRequest): Boolean {
+        val origin = request.headers["origin"]?.trim() ?: return false
+        if (origin == "null") return true
+        val uri = runCatching { java.net.URI(origin) }.getOrNull() ?: return true
+        val originHost = uri.host?.lowercase()?.removeSurrounding("[", "]") ?: return true
+        if (originHost in setOf("localhost", "127.0.0.1", "::1")) return false
+        val hostHeader = request.headers["host"].orEmpty()
+        val hostOnly = if (hostHeader.startsWith("[")) {
+            hostHeader.substringBefore(']').removePrefix("[")
+        } else {
+            hostHeader.substringBefore(':')
+        }
+        return originHost != hostOnly.trim().lowercase()
+    }
+
+    /** 现代 Streamable HTTP 下不允许的 HTTP 方法：405，并给出 Allow。 */
+    private fun respondMethodNotAllowed(output: OutputStream, allow: String) {
+        respond(
+            output = output,
+            status = 405,
+            body = """{"code":"method_not_allowed","error":"该 HTTP 方法在 MCP Streamable HTTP 传输中不可用"}""",
+            headers = listOf("Allow" to allow),
             contentType = JSON_UTF8,
         )
     }
@@ -883,6 +933,8 @@ class HttpGatewayServer(
         401 -> "Unauthorized"
         403 -> "Forbidden"
         404 -> "Not Found"
+        405 -> "Method Not Allowed"
+        415 -> "Unsupported Media Type"
         429 -> "Too Many Requests"
         500 -> "Internal Server Error"
         else -> "OK"
