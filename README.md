@@ -4,7 +4,7 @@
 
 > 本项目由 AI 编写与维护。代码、文档、提交记录与发布产物均由 AI 参与产出，人类负责提需求、评审与真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
-当前版本 **0.10.1**（快照 `versionCode 68`）。协议为 MCP `2025-06-18`，Streamable HTTP，端点 `POST /mcp`。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)。
+当前版本 **0.10.1**（快照 `versionCode 68`）。协议为 MCP `2025-06-18`（会话式），Streamable HTTP，端点 `POST /mcp`；同时应答 2026-07-28 修订的 `server/discover` 探测，让新协议客户端自动回退到 `initialize`。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与探测见 [docs/protocol.md](docs/protocol.md)。
 
 ## 特性
 
@@ -210,6 +210,7 @@ mimir/
 ## 文档
 
 - [设计文档](docs/design.md)：协议、安全、工具签名与里程碑
+- [协议版本与 server/discover](docs/protocol.md)：支持的版本、探测字段、版本协商与易误判点
 - [项目简介](docs/intro.md)：为什么需要它、三层分工、能力清单
 
 ## 许可

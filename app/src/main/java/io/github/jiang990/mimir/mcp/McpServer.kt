@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -32,8 +33,11 @@ data class McpResult(
 /**
  * MCP 协议层（design.md §3）：只处理 JSON-RPC 方法，不感知 HTTP。
  *
- * 已实现：initialize / notifications/initialized / tools/list / tools/call / ping；
+ * 已实现：initialize / server/discover / notifications/initialized / tools/list / tools/call / ping；
  * 其余方法统一 -32601。
+ *
+ * `initialize` 与 `server/discover` 都在会话检查之前处理（不需要 Mcp-Session-Id），
+ * 其余方法必须带有效会话，否则返回 404 交由 HTTP 层翻译。
  */
 class McpServer(
     private val registry: ToolRegistry,
@@ -63,18 +67,30 @@ class McpServer(
             return McpResult(status = 202, body = null)
         }
 
-        if (method == "initialize") {
-            val newSession = sessions.create()
-            // 会话建立后立即可见（在生成响应之前写入）
-            GatewayState.sessionCount.value = sessions.count()
+        // 会话免检方法：initialize 与 server/discover 都不需要 Mcp-Session-Id。
+        // server/discover 是 2026-07-28 新协议的握手探测（客户端连接的第一步），
+        // 只返回能力清单，**不建会话**；只有 initialize 才建。
+        if (method == "initialize" || method == "server/discover") {
+            val params = root["params"] as? JsonObject ?: JsonObject(emptyMap())
+            val result = if (method == "initialize") {
+                initializeResult(negotiateProtocolVersion(params.stringOrNull("protocolVersion")))
+            } else {
+                // params 里可能带 protocolVersion/clientInfo 等字段，一律忽略，不因未知字段报错
+                discoverResult()
+            }
+            val newSession = if (method == "initialize") sessions.create() else null
+            if (newSession != null) {
+                // 会话建立后立即可见（在生成响应之前写入）
+                GatewayState.sessionCount.value = sessions.count()
+            }
             return McpResult(
                 status = 200,
-                body = successResponse(id, initializeResult()).toString(),
+                body = successResponse(id, result).toString(),
                 newSessionId = newSession,
             )
         }
 
-        // 除 initialize 外都必须带有效会话；失效时按 MCP 规范返回 404，客户端应重新 initialize
+        // 除 initialize / server/discover 外都必须带有效会话；失效时按 MCP 规范返回 404，客户端应重新 initialize
         if (sessionId == null || !sessions.touch(sessionId)) {
             return McpResult(status = 404, body = null)
         }
@@ -100,6 +116,8 @@ class McpServer(
     private suspend fun dispatch(method: String, params: JsonObject, sourceIp: String?): JsonElement =
         when (method) {
             "ping" -> buildJsonObject { }
+            // 客户端也可能在已建会话后再调 discover（SDK 的公开 discover() 方法），同样应答
+            "server/discover" -> discoverResult()
             "tools/list" -> registry.listTools(params)
             "tools/call" -> callTool(params, sourceIp)
             "resources/list" -> listResources()
@@ -246,27 +264,79 @@ class McpServer(
         }.toString()
     }
 
-    private fun initializeResult(): JsonObject = buildJsonObject {
-        put("protocolVersion", JsonRpc.PROTOCOL_VERSION)
-        putJsonObject("capabilities") {
-            putJsonObject("tools") { put("listChanged", false) }
-            putJsonObject("resources") {
-                put("subscribe", false)
-                put("listChanged", false)
-            }
+    /**
+     * 版本协商：客户端 `params.protocolVersion` 在 [JsonRpc.SUPPORTED_PROTOCOL_VERSIONS] 里，
+     * 就回客户端要的那个版本（双方都支持即互相兼容）；否则回 [JsonRpc.PROTOCOL_VERSION]。
+     *
+     * 注意「否则」这一支：新版 SDK 的 legacy 握手会先拿它的首选老版本（2.2.0 是 `2025-11-25`）
+     * 发 `initialize`，然后要求服务端回复出现在它自己的支持列表里。回一个它不认识的版本会直接
+     * 抛 "Server's protocol version is not supported"，所以这里只能回我们真支持的 2025-06-18。
+     */
+    private fun negotiateProtocolVersion(requested: String?): String =
+        requested?.takeIf { it in JsonRpc.SUPPORTED_PROTOCOL_VERSIONS } ?: JsonRpc.PROTOCOL_VERSION
+
+    /** 服务的 capabilities；`initialize` 与 `server/discover` 共用同一份，避免两处漂移。 */
+    private fun capabilities(): JsonObject = buildJsonObject {
+        putJsonObject("tools") { put("listChanged", false) }
+        putJsonObject("resources") {
+            put("subscribe", false)
+            put("listChanged", false)
         }
+    }
+
+    /** 服务的 instructions；`initialize` 与 `server/discover` 共用同一份。 */
+    private fun instructions(): String =
+        "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。" +
+            "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。" +
+            "并发能力（三个数不要混用）：① 最多同时处理 ${HttpGatewayServer.MAX_CONNECTIONS} 个 MCP 请求（连接级，排队队列为无，超出直接拒绝）；" +
+            "② shell 命令最多同时执行 ${ShellRunner.MAX_CONCURRENCY} 条，任何一个走特权 shell 的工具调用都占一个槽位，" +
+            "占满后新的 shell 请求 3 秒内拿不到槽位即返回 busy=true（不排队），单条命令超时后该槽位被放弃并换新 worker；" +
+            "③ 单次工具调用超时 ${ToolRegistry.TOOL_TIMEOUT_MS}ms。机器可读版本见 mimir://self 的 limits 段。"
+
+    /**
+     * `server/discover`（2026-07-28 修订引入的握手探测）：客户端连接时第一步调用、不带会话，
+     * 用来在不建会话的情况下拿到支持的协议版本与能力清单。
+     *
+     * `supportedVersions` **故意只列 2025-06-18**：现代 era 的会话语义尚未实现，广告 2026-07-28
+     * 会让客户端进入无会话路径，随后的 `tools/list` 仍会被 404。只列 2025-06-18 时，新版 SDK 判定
+     * 无现代交集，按自身 fallback 回退到 `initialize` 握手（这是 A 方案，也是将来 B 落地前的兜底）。
+     *
+     * 字段尽量宽容，让不同小版本的 SDK 都能解析：
+     * - `supportedVersions`：2.2.0 SDK 的 DiscoverResultSchema 真正解析的字段（必需）；
+     * - `protocolVersion` / `supportedProtocolVersions` / `protocolVersions`：别名，兼容更宽松或更老口径的客户端；
+     * - `serverInfo`：顶层 + `_meta["io.modelcontextprotocol/serverInfo"]`（规范 SHOULD，SDK 从 `_meta` 取）；
+     * - `capabilities` / `instructions`：与 `initialize` 完全同一份。
+     */
+    private fun discoverResult(): JsonObject = buildJsonObject {
+        put("protocolVersion", JsonRpc.PROTOCOL_VERSION)
+        put("supportedVersions", protocolVersionArray())
+        put("supportedProtocolVersions", protocolVersionArray())
+        put("protocolVersions", protocolVersionArray())
+        put("capabilities", capabilities())
         putJsonObject("serverInfo") {
             put("name", "mimir")
             put("version", serverVersion)
         }
-        put(
-            "instructions",
-            "Android 整机 MCP 网关；工具调用需携带 Mcp-Session-Id。" +
-                "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。" +
-                "并发能力（三个数不要混用）：① 最多同时处理 ${HttpGatewayServer.MAX_CONNECTIONS} 个 MCP 请求（连接级，排队队列为无，超出直接拒绝）；" +
-                "② shell 命令最多同时执行 ${ShellRunner.MAX_CONCURRENCY} 条，任何一个走特权 shell 的工具调用都占一个槽位，" +
-                "占满后新的 shell 请求 3 秒内拿不到槽位即返回 busy=true（不排队），单条命令超时后该槽位被放弃并换新 worker；" +
-                "③ 单次工具调用超时 ${ToolRegistry.TOOL_TIMEOUT_MS}ms。机器可读版本见 mimir://self 的 limits 段。",
-        )
+        putJsonObject("_meta") {
+            putJsonObject("io.modelcontextprotocol/serverInfo") {
+                put("name", "mimir")
+                put("version", serverVersion)
+            }
+        }
+        put("instructions", instructions())
+    }
+
+    private fun protocolVersionArray() = buildJsonArray {
+        JsonRpc.SUPPORTED_PROTOCOL_VERSIONS.forEach { add(JsonPrimitive(it)) }
+    }
+
+    private fun initializeResult(protocolVersion: String): JsonObject = buildJsonObject {
+        put("protocolVersion", protocolVersion)
+        put("capabilities", capabilities())
+        putJsonObject("serverInfo") {
+            put("name", "mimir")
+            put("version", serverVersion)
+        }
+        put("instructions", instructions())
     }
 }

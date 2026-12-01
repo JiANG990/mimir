@@ -18,6 +18,19 @@
 
 需要「从此刻起的新日志」时用时间锚点参数（`since_ms` / `since="now"`）；需要等待某个模式出现时用 `wait until=log:`，它锚定调用时刻，不命中历史日志。
 
+## 新版客户端的探测回退路径
+
+2026-07-28 新协议的客户端（如 `@modelcontextprotocol/client` 2.2.0）连接时第一步发的是
+不带会话的 `server/discover` 探测，而不是 `initialize`。本服务应答探测，但 `supportedVersions`
+**故意只列 2025-06-18**（现代 era 的会话语义尚未实现，见 `docs/protocol.md`）。客户端因此判定
+无现代交集、回退到 `initialize` 握手——这是预期行为，不是降级故障；每次连接会多一次探测往返。
+
+需要留意的误判形态：若某个版本把探测拦成了「必须带会话」，探测会拿到
+`-32600 Missing or invalid Mcp-Session-Id`，SDK 把它判为协商失败，退避重试（实测 10 次 +
+30 秒）后直接放弃。此时症状是「客户端连不上」，而 `curl` 手发 `initialize` 一切正常，
+容易误判成网络或客户端配置问题。排查时先直接 `curl` 发 `server/discover`（不带
+`Mcp-Session-Id`），确认它没有被会话检查拦下。
+
 ## `initialize` 首次握手耗时
 
 冷启动后第一次 `initialize` 可能明显慢于后续请求（实测数秒级，后续 `tools/call` 约 1 秒）。原因是首次请求要触发的类初始化与特权后端探测都在同一路径上，尚未异步化。
