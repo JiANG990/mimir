@@ -277,7 +277,7 @@ mimir/
 
 ## 相关项目
 
-- [**Bifrost（彩虹桥）**](https://github.com/JiANG990/Bifrost) — 同一作者的 Android 网络层 MCP：基于 sing-box，按 Wi-Fi（SSID）自动切换出站模式与 DNS，内置 MCP 服务器供 AI 查状态与切换出站。整机层用 Mimir，网络层用 Bifrost。
+- [**Bifrost（彩虹桥）**](https://github.com/JiANG990/bifrost-singbox) — 同一作者的 Android 网络层 MCP：基于 sing-box，按 Wi-Fi（SSID）自动切换出站模式与 DNS，内置 MCP 服务器供 AI 查状态与切换出站。整机层用 Mimir，网络层用 Bifrost。
 
 ## 许可
 
