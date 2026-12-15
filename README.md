@@ -4,11 +4,11 @@
 
 > 本项目由 AI 编写与维护。代码、文档、提交记录与发布产物均由 AI 参与产出，人类负责提需求、评审与真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
-当前版本 **0.11.0**（`versionCode 103`）。同时支持 MCP `2026-07-28`（现代、无状态）与 `2025-06-18`（legacy、会话式），Streamable HTTP，端点 `POST /mcp`；现代客户端由 `server/discover` 自动协商，不再需要 `initialize` 会话。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与请求头规则见 [docs/protocol.md](docs/protocol.md)。
+当前版本 **0.11.4**（`versionCode 107`）。同时支持 MCP `2026-07-28`（现代、无状态）与 `2025-06-18`（legacy、会话式），Streamable HTTP，端点 `POST /mcp`；现代客户端由 `server/discover` 自动协商，不再需要 `initialize` 会话。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与请求头规则见 [docs/protocol.md](docs/protocol.md)。
 
 ## 特性
 
-- **整机能力**：28 个工具，分 `core` / `dev` / `debug` / `apps` 四个能力包，按需开启，默认不把上下文塞满。
+- **整机能力**：31 个工具，分 `core` / `dev` / `debug` / `apps` 四个能力包，按需开启，默认不把上下文塞满（`debug` 包默认关闭，默认可见 27 个）。
 - **两种特权后端**：Root（libsu，uid 0）与 Shizuku（uid 2000），启动时自动选优；都没有时进入受限档，只保留不需要特权的工具。
 - **写操作审批**：校验 → 签发批准令牌 → 人工确认 → 执行，令牌与 arguments 摘要绑定，有效期 5 分钟，参数改动即失效。
 - **三层参数校验**：网关层 `SchemaGuard` 按 `inputSchema` 校验 `required` / `type` / `enum` / 值域 / 长度，再交给各工具 `validate()` 做业务语义校验，最后才执行；全部发生在签发令牌之前。
@@ -102,6 +102,7 @@ legacy 客户端仍可走 `initialize`：响应头返回 `Mcp-Session-Id`，后�
 | `pkg_manage` | 安装（本地路径或 URL）/卸载/停止/禁用/启用，`clear` 会擦数据 | dangerous |
 | `screen` | 截图，返回文件路径与宽高，不回 base64；`scale` 须在 0.1–1.0 | sensitive |
 | `input` | 注入点击/滑动/ASCII 文本/按键；非 ASCII 文本用 `clipboard_set` + 粘贴 | sensitive |
+| `clock` | 读取设备时区、当前 epoch 毫秒、UTC 时间、时区偏移与开机时长 | safe |
 
 ### dev（开发，默认开启）
 
@@ -119,6 +120,8 @@ legacy 客户端仍可走 `initialize`：响应头返回 `Mcp-Session-Id`，后�
 | `undo` | 列出/执行撤销点：file 写删、settings put、pkg disable 可回滚 | sensitive |
 | `app_info` | 版本、签名、ABI、权限、系统应用标记 | safe |
 | `forward` | 设备侧 TCP 代理（socat），默认只听 `127.0.0.1`，`allow_lan` 才开放局域网 | dangerous |
+| `update` | 查询 / 下载 / 安装应用自更新；`install` 需审批并绑定 `artifact_digest` | sensitive |
+| `plan` | 多条操作合成一份清单整份批准（实验功能，默认关闭） | sensitive |
 
 ### debug（调试，默认关闭）
 
@@ -243,4 +246,4 @@ mimir/
 
 ## 许可
 
-[MIT](LICENSE)。仅供自有设备的调试与自动化使用；本工具提供的能力等价于把设备控制权交给网络对端，请自行评估并承担风险。
+MIT。仅供自有设备的调试与自动化使用；本工具提供的能力等价于把设备控制权交给网络对端，请自行评估并承担风险。

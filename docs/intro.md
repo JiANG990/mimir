@@ -46,8 +46,8 @@ Mimir 补的就是这一段：让 AI 自己完成验证闭环。
 
 | 包 | 工具 | 默认 |
 |---|---|---|
-| 核心 core | `diagnose` `selfcheck` `shell` `shell_ro` `logcat` `pkg_list` `pkg_manage` `screen` `input` | 开 |
-| 开发 dev | `file` `settings` `su_shell` `download` `ui` `env` `job` `clipboard_get` `clipboard_set` `undo` `app_info` `forward` | 开 |
+| 核心 core | `diagnose` `selfcheck` `shell` `shell_ro` `logcat` `pkg_list` `pkg_manage` `screen` `input` `clock` | 开 |
+| 开发 dev | `file` `settings` `su_shell` `download` `ui` `env` `job` `clipboard_get` `clipboard_set` `undo` `app_info` `forward` `update` `plan` | 开（`plan` 为实验功能，默认关闭） |
 | 调试 debug | `crash` `perf` `activity` `monkey` | 关 |
 | 架构补充 apps | `net` `wait` `mcp_apps` | 开 |
 
@@ -106,7 +106,7 @@ Kotlin + Jetpack Compose（界面）· 手写 HTTP/1.1 传输（`android.system.
 
 ## 状态
 
-活跃开发中，当前版本 0.11.0。已实现：MCP 传输与会话、三层安全、Root 与 Shizuku 后端、28 个工具、审批与撤销、`SchemaGuard` / `PathPolicy` 统一校验、`selfcheck` 自检、应用内更新。
+活跃开发中，当前版本 0.11.4（`versionCode` 107）。已实现：MCP 传输与会话（`2026-07-28` 与 `2025-06-18` 双 era）、三层安全、Root 与 Shizuku 后端、31 个工具（`debug` 包默认关闭时可见 27 个）、审批与撤销、`SchemaGuard` / `PathPolicy` 统一校验、`selfcheck` 自检、工具描述分档与 `mimir://tools`、应用内更新。
 
 ---
 
