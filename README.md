@@ -1,6 +1,14 @@
 # Mimir
 
+[![Release](https://img.shields.io/github/v/release/JiANG990/mimir?color=blue)](https://github.com/JiANG990/mimir/releases)
+[![Build](https://github.com/JiANG990/mimir/actions/workflows/build.yml/badge.svg)](https://github.com/JiANG990/mimir/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Android 7+](https://img.shields.io/badge/Android-7%2B-3ddc84?logo=android&logoColor=white)](#快速开始)
+[![MCP](https://img.shields.io/badge/MCP-2026--07--28%20%2B%202025--06--18-8a2be2)](docs/protocol.md)
+
 **Android 整机 MCP 网关**：在手机上常驻一个局域网 HTTP MCP 服务器，把整机能力（shell、文件、应用、截图、输入、日志、崩溃现场）暴露给任意 MCP 客户端，让 AI 直接完成「装 → 跑 → 看 → 修」的闭环。
+
+> **English** — Mimir is an Android app (Kotlin) that runs a local MCP (Model Context Protocol) server on your phone and exposes whole-device capabilities — shell (Root/Shizuku), packages, logcat, files, screen, input, UI tree, network, crash dumps — to any MCP client. 31 structured tools in 4 capability packs, approval tokens + undo for writes, schema & path guards, self-check, dual protocol era (`2026-07-28` stateless + `2025-06-18` legacy), MIT. Built so an AI agent can close the "install → run → inspect → fix" loop on a real device.
 
 > 本项目由 AI 编写与维护。代码、文档、提交记录与发布产物均由 AI 参与产出，人类负责提需求、评审与真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
@@ -18,6 +26,26 @@
 - **自检工具**：`selfcheck` 把 schema 声明变成可执行断言跑一遍全工具，任何「声明与实现脱节」都能当场暴露。
 - **应用内更新**：可检查 GitHub Releases 并直接下载安装新版本。
 - **MIT 许可**，构建统一在 GitHub Actions 完成，产物发布到 Releases。
+
+## 它解决什么问题
+
+AI 能写代码、能跑 CI，但在真机上仍然**看不见、点不了、验证不了**：包装上了吗？崩了吗？界面卡在哪？Mimir 把手机的系统事实做成 MCP 工具，让 AI 自己完成验证闭环，不用人拿着手机来回搬。
+
+| 与谁比 | 区别 |
+|---|---|
+| `adb` | 免数据线、免电脑常驻；局域网/隧道内 HTTP MCP，AI 客户端直接连 |
+| Termux + 裸 shell MCP | 不是一条裸 shell：31 个结构化工具 + schema 校验 + 审批令牌 + 撤销 + 自检，失败可判定 |
+| UI 自动化（Appium 等） | 面向 AI 设计的整机视角：进程、日志、崩溃、网络、应用、文件与 UI 都有 |
+
+```mermaid
+flowchart LR
+    AI["AI 客户端<br/>(MCP over HTTP)"] -->|Bearer 令牌 + 网段白名单| G["Mimir 网关<br/>POST /mcp"]
+    G --> M["McpServer<br/>双 era + 工具描述分档"]
+    M --> R["ToolRegistry<br/>SchemaGuard + 审批令牌 + Undo + selfcheck"]
+    R --> B["特权后端<br/>Root / Shizuku / 受限降级"]
+    B --> D["Android 系统事实<br/>进程 · 日志 · 包 · 文件 · UI · 网络"]
+    R --> L["LogBus · mimir://logs / diagnose / selfcheck"]
+```
 
 ## 快速开始
 
@@ -246,6 +274,10 @@ mimir/
 - [设计文档](docs/design.md)：协议、安全、工具签名与里程碑
 - [协议版本与 server/discover](docs/protocol.md)：支持的版本、探测字段、版本协商与易误判点
 - [项目简介](docs/intro.md)：为什么需要它、三层分工、能力清单
+
+## 相关项目
+
+- [**Bifrost（彩虹桥）**](https://github.com/JiANG990/Bifrost) — 同一作者的 Android 网络层 MCP：基于 sing-box，按 Wi-Fi（SSID）自动切换出站模式与 DNS，内置 MCP 服务器供 AI 查状态与切换出站。整机层用 Mimir，网络层用 Bifrost。
 
 ## 许可
 
