@@ -425,8 +425,15 @@ class McpServer(
      * 发 `initialize`，然后要求服务端回复出现在它自己的支持列表里。回一个它不认识的版本会直接
      * 抛 "Server's protocol version is not supported"，所以这里只能回我们真支持的 2025-06-18。
      */
-    private fun negotiateProtocolVersion(requested: String?): String =
-        requested?.takeIf { it in JsonRpc.SUPPORTED_PROTOCOL_VERSIONS } ?: JsonRpc.PROTOCOL_VERSION
+    private fun negotiateProtocolVersion(requested: String?): String {
+        val r = requested?.trim()
+        if (r != null && r in JsonRpc.SUPPORTED_PROTOCOL_VERSIONS) return r
+        // 客户端要的是它自己的老版本（如 2.2.0 的 2025-11-25）：只能回 2025-06-18。
+        // 回 MODERN（2026-07-28）不在客户端的 legacy 支持列表里，会被判
+        // "Server's protocol version is not supported" 直接断开。
+        // initialize 本身就是 legacy 握手（现代客户端走 server/discover），所以非现代请求一律回 legacy。
+        return if (r == JsonRpc.MODERN_PROTOCOL_VERSION) JsonRpc.PROTOCOL_VERSION else JsonRpc.LEGACY_PROTOCOL_VERSION
+    }
 
     /** 服务的 capabilities；`initialize` 与 `server/discover` 共用同一份，避免两处漂移。 */
     private fun capabilities(): JsonObject = buildJsonObject {
