@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Heimdall HTTP 韧性自测（真机或本机对 127.0.0.1:PORT 跑）。
+"""Mimir HTTP 韧性自测（真机或本机对 127.0.0.1:PORT 跑）。
 
 验证：
 1. GET /health 200
-2. 不带 Mcp-Session-Id 的 POST /mcp tools/list 必须返回 200 + JSON-RPC error（-32600），
-   不能是无 body 的 404，也不能让服务失去响应
+2. 不带 Mcp-Session-Id 的 POST /mcp tools/list 必须返回 404 + JSON-RPC error（-32001），
+   不能是无 body 的响应，也不能让服务失去响应
+   （v0.11.1 起按 MCP 规范把 legacy 会话失效改为 HTTP 404 + -32001，客户端据此自动重新 initialize；
+   CI 里的 JVM 单测 HttpGatewayResilienceTest 固定覆盖同一组断言，本脚本供真机/本机手动复测）
 3. 之后再连 20 次 /health，必须全部 200
 
 用法：
@@ -65,13 +67,14 @@ def main() -> int:
     payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
     status, body = request(args.host, args.port, "POST", "/mcp", payload, args.token)
     print(f"[2] POST /mcp tools/list (无 session) -> {status} {body[:120]!r}")
-    if status != 200:
+    if status != 404:
+        print("    期望 HTTP 404（v0.11.1 起按规范返回会话失效，而不是 200/401 或空 body）")
         failures += 1
     else:
         try:
             parsed = json.loads(body or b"{}")
-            if parsed.get("error", {}).get("code") != -32600:
-                print("    JSON-RPC error code 不是 -32600")
+            if parsed.get("error", {}).get("code") != -32001:
+                print("    JSON-RPC error code 不是 -32001")
                 failures += 1
         except Exception as exc:  # noqa: BLE001
             print(f"    响应不是合法 JSON：{exc}")

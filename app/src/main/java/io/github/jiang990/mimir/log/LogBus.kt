@@ -29,7 +29,7 @@ data class LogEntry(
  */
 object LogBus {
 
-    private const val MAX_ENTRIES = 200
+    const val MAX_ENTRIES = 200
     private const val TAG = "mimir"
 
     private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())

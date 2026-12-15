@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.jiang990.mimir"
         minSdk = 26
         targetSdk = 35
-        versionCode = 107
-        versionName = "0.11.4"
+        versionCode = 108
+        versionName = "0.11.5"
     }
 
     lint {
@@ -24,6 +24,12 @@ android {
         checkReleaseBuilds = false
         xmlReport = true
         htmlReport = false
+    }
+
+    // JVM 单测里 HttpGatewayServer 只用到 SystemClock.elapsedRealtime() 与 android.util.Log，
+    // 用默认返回值即可跑起真实监听；AndroidKeyStore / Keystore 仍不可用（测试用 TokenStore 反射注入令牌）。
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     signingConfigs {
@@ -104,5 +110,13 @@ dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
+    testImplementation("junit:junit:4.13.2")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+// CI 只执行 gradle assembleDebug / lintDebug，不单独跑 test 任务；
+// 把 JVM 单测挂到 assembleDebug 前置，让 HTTP 韧性回归随每次构建执行，失败则不出包。
+tasks.matching { it.name == "assembleDebug" }.configureEach {
+    dependsOn("testDebugUnitTest")
 }
