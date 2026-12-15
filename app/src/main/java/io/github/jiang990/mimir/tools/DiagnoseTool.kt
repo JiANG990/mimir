@@ -50,6 +50,7 @@ object DiagnoseTool : MimirTool {
     }
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         if (!args.containsKey("package")) return null
         val raw = args.stringOrNull("package")
             ?: return "invalid_arguments: package 需为字符串"

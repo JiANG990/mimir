@@ -69,6 +69,7 @@ object ScreenTool : MimirTool {
      * 不传 scale 仍是 1.0 原图，合法路径行为不变。
      */
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
             ?: return "缺少参数 op（目前仅支持 capture）"
         if (op != "capture") return "未知 op：$op（目前仅支持 capture）"

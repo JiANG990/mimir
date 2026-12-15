@@ -57,6 +57,7 @@ object ForwardTool : MimirTool {
     private val CANONICAL_PORT = Regex("^(0|[1-9]\\d{0,4})$")
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（list|add|remove）"
         if (op !in setOf("list", "add", "remove")) return "op 非法：$op（可选 list|add|remove）"

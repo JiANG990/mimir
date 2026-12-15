@@ -72,6 +72,7 @@ object FileTool : MimirTool {
     }
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
             ?: return "缺少参数 op（read|write|list|stat|delete）"
         if (op !in setOf("read", "write", "list", "stat", "delete")) {

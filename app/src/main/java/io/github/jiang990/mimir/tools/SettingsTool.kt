@@ -31,6 +31,7 @@ object SettingsTool : MimirTool {
         args.stringOrNull("op")?.trim()?.lowercase() == "put"
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（get|put）"
         if (op !in setOf("get","put")) return "op 非法：$op（可选 get|put）"

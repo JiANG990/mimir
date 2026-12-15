@@ -29,6 +29,7 @@ object UndoTool : MimirTool {
     override val requiredCaps: Set<Cap> = setOf(Cap.FILE)
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
             ?: return "缺少参数 op（list|apply）"
         if (op !in setOf("list", "apply")) return "op 非法：$op（可选 list|apply）"

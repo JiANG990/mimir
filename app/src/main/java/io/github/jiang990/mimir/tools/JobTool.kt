@@ -42,6 +42,7 @@ object JobTool : MimirTool {
     }
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（start|status|list|kill）"
         if (op !in setOf("start","status","list","kill")) return "op 非法：$op（可选 start|status|list|kill）"

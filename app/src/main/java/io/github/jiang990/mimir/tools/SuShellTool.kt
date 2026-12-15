@@ -53,6 +53,7 @@ object SuShellTool : MimirTool {
 
     /** 发令牌之前先拒绝空命令：这是风险最高的工具，不能把空 cmd 送进审批。 */
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val cmd = args.stringOrNull("cmd")
         if (cmd.isNullOrBlank()) return "缺少参数 cmd（不能为空）"
         CmdArgs.lengthError(cmd)?.let { return it }

@@ -31,6 +31,7 @@ object InputTool : MimirTool {
     private const val DEFAULT_DURATION_MS = 300
 
     override fun validate(args: JsonObject): String? {
+        rejectUnknownArguments(args)?.let { return it }
         val op = args.stringOrNull("op")?.trim()?.lowercase()
         if (op == null) return "缺少参数 op（tap|swipe|text|key）"
         if (op !in setOf("tap", "swipe", "text", "key")) {
