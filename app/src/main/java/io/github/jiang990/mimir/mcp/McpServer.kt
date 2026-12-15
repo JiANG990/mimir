@@ -3,6 +3,7 @@ package io.github.jiang990.mimir.mcp
 import io.github.jiang990.mimir.diag.SelfReport
 import io.github.jiang990.mimir.state.GatewayState
 import io.github.jiang990.mimir.shell.ShellRunner
+import io.github.jiang990.mimir.tools.LogsResource
 import io.github.jiang990.mimir.tools.ToolRegistry
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonElement
@@ -313,7 +314,7 @@ class McpServer(
         }
     }
 
-    /** 只读资源：`mimir://self`（自身状态）、`mimir://policy`（批准策略）、`mimir://plan-audit`（plan 审计）、`mimir://tools`（工具完整说明）。 */
+    /** 只读资源：`mimir://self`（自身状态）、`mimir://policy`（批准策略）、`mimir://plan-audit`（plan 审计）、`mimir://tools`（工具完整说明）、`mimir://logs`（自身运行日志）。 */
     private fun listResources(): JsonElement = buildJsonObject {
         put("resources", buildJsonArray {
             add(buildJsonObject {
@@ -359,6 +360,18 @@ class McpServer(
                 )
                 put("mimeType", "text/markdown")
             })
+            add(buildJsonObject {
+                put("uri", LOGS_URI)
+                put("name", "logs")
+                put("title", "Mimir 自身运行日志")
+                put(
+                    "description",
+                    "网关自身运行日志（LogBus 内存环形缓冲，最近 200 条），含启动/停止、冻结与错误记录、" +
+                        "工具调用审计摘要（已脱敏）；只读，审计是事后追溯。按时间正序返回最近匹配条目；" +
+                        "resources/read 可带可选参数 level（INFO/WARN/ERROR，逗号分隔或数组）、since_ms（epoch 毫秒）、limit（1..200，默认 50）",
+                )
+                put("mimeType", "application/json")
+            })
         })
     }
 
@@ -370,6 +383,7 @@ class McpServer(
             POLICY_URI -> "application/json" to POLICY_TEXT
             PLAN_AUDIT_URI -> "application/json" to registry.planAuditResource()
             TOOLS_URI -> "text/markdown" to registry.toolsResource(params)
+            LOGS_URI -> "application/json" to LogsResource.render(params)
             else -> throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
         }
         return buildJsonObject {
@@ -388,6 +402,7 @@ class McpServer(
         const val POLICY_URI = "mimir://policy"
         const val PLAN_AUDIT_URI = "mimir://plan-audit"
         const val TOOLS_URI = "mimir://tools"
+        const val LOGS_URI = "mimir://logs"
 
         /** 批准策略的机器可读陈述；唯一事实来源仍是 tools/ApprovalPolicy.kt。 */
         private val POLICY_TEXT: String = buildJsonObject {
@@ -461,7 +476,8 @@ class McpServer(
     /** 服务的 instructions；`initialize` 与 `server/discover` 共用同一份。 */
     private fun instructions(): String =
         "Android 整机 MCP 网关；同时支持 2026-07-28 无状态协议与 2025-06-18 会话协议（现代请求走参数里的 _meta 信封，legacy 请求带 Mcp-Session-Id）。" +
-            "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针。" +
+            "自身状态用 diagnose 工具或 mimir://self 资源读取，无需外部探针；" +
+            "自身运行日志用只读资源 mimir://logs 读取（支持 level / since_ms / limit 过滤）。" +
             "并发能力（三个数不要混用）：① 最多同时处理 ${HttpGatewayServer.MAX_CONNECTIONS} 个 MCP 请求（连接级，排队队列为无，超出直接拒绝）；" +
             "② shell 命令最多同时执行 ${ShellRunner.MAX_CONCURRENCY} 条，任何一个走特权 shell 的工具调用都占一个槽位，" +
             "占满后新的 shell 请求 3 秒内拿不到槽位即返回 busy=true（不排队），单条命令超时后该槽位被放弃并换新 worker；" +

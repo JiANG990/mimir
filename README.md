@@ -4,7 +4,7 @@
 
 > 本项目由 AI 编写与维护。代码、文档、提交记录与发布产物均由 AI 参与产出，人类负责提需求、评审与真机验收。提 issue / PR 前请知悉：回复与改动同样可能来自 AI。
 
-当前版本 **0.11.4**（`versionCode 107`）。同时支持 MCP `2026-07-28`（现代、无状态）与 `2025-06-18`（legacy、会话式），Streamable HTTP，端点 `POST /mcp`；现代客户端由 `server/discover` 自动协商，不再需要 `initialize` 会话。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与请求头规则见 [docs/protocol.md](docs/protocol.md)。
+当前版本 **0.11.5**（`versionCode 108`）。同时支持 MCP `2026-07-28`（现代、无状态）与 `2025-06-18`（legacy、会话式），Streamable HTTP，端点 `POST /mcp`；现代客户端由 `server/discover` 自动协商，不再需要 `initialize` 会话。设计细节见 [docs/design.md](docs/design.md)，项目背景见 [docs/intro.md](docs/intro.md)，协议版本与请求头规则见 [docs/protocol.md](docs/protocol.md)。
 
 ## 特性
 
@@ -167,6 +167,8 @@ legacy 客户端仍可走 `initialize`：响应头返回 `Mcp-Session-Id`，后�
 
 `mimir://tools`（只读，`text/markdown`）：列出全部可见工具的完整 `description`、能力包、是否只读、风险等级，以及每个参数的名字/类型/必填/可选值/说明。`resources/read` 可带 `params.only`（与 `tools/list` 的 `only` 同语义，支持分组别名）只读取子集。
 
+`mimir://logs`（只读，`application/json`）：网关自身运行日志（内存环形缓冲，最近 200 条），含启动/停止、冻结与错误记录、工具调用审计摘要（已脱敏）。`resources/read` 支持可选参数 `level`（`INFO` / `WARN` / `ERROR`，逗号分隔字符串或数组）、`since_ms`（epoch 毫秒）、`limit`（1–200，默认 50），按时间正序返回最近匹配的条目；进程重启即清空，完整落盘日志在 `filesDir/mimir.log`。
+
 ## 安全模型
 
 - **网段白名单**：只认 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 完全不参与判定；未命中返回 403 且无响应体。
@@ -207,6 +209,7 @@ legacy 客户端仍可走 `initialize`：响应头返回 `Mcp-Session-Id`，后�
 - push 到 `main` 或手动触发 `build` workflow，产出 `mimir-debug-apk` artifact；
 - 打 tag 后同一 workflow 会把 APK 发布到 GitHub Releases，应用内更新读取的就是这里；
 - 构建环境：JDK 17、Android SDK Platform 35、Build-Tools 35.x、Gradle 8.9（仓库不提交 wrapper jar，用命令行 Gradle）；AGP 8.7.3 / Kotlin 2.0.21 / Compose BOM 2024.10.00。
+- `assembleDebug` 前置自动跑 `testDebugUnitTest`（JVM 单测，含 HTTP 韧性回归 `HttpGatewayResilienceTest`，失败则不出包）；真机/本机手动复测用 `python3 tools/verify_http_resilience.py --port <端口> --token <token>`。
 
 有 Android SDK 的机器上本地构建：
 

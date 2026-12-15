@@ -92,6 +92,7 @@ Mimir 补的就是这一段：让 AI 自己完成验证闭环。
 - 实现 `server/discover` / `tools/list` / `tools/call` / `resources/list` / `resources/read`（现代）；`initialize` / `notifications/initialized` / `ping`（legacy）
 - legacy 会话 30 分钟过期，最多保留 32 个；现代请求不建会话
 - 大结果不内联返回：截图、UI 树、文件都落盘后返回路径与尺寸，避免把几 MB 内容塞进模型上下文
+- 只读资源：`mimir://self`（状态）、`mimir://policy`（批准策略）、`mimir://plan-audit`（plan 审计）、`mimir://tools`（工具完整说明）、`mimir://logs`（自身运行日志，支持 `level` / `since_ms` / `limit` 过滤）
 - 长任务走异步 `job` + 轮询，不做长时间阻塞请求
 
 ---
@@ -106,7 +107,7 @@ Kotlin + Jetpack Compose（界面）· 手写 HTTP/1.1 传输（`android.system.
 
 ## 状态
 
-活跃开发中，当前版本 0.11.4（`versionCode` 107）。已实现：MCP 传输与会话（`2026-07-28` 与 `2025-06-18` 双 era）、三层安全、Root 与 Shizuku 后端、31 个工具（`debug` 包默认关闭时可见 27 个）、审批与撤销、`SchemaGuard` / `PathPolicy` 统一校验、`selfcheck` 自检、工具描述分档与 `mimir://tools`、应用内更新。
+活跃开发中，当前版本 0.11.5（`versionCode` 108）。已实现：MCP 传输与会话（`2026-07-28` 与 `2025-06-18` 双 era）、三层安全、Root 与 Shizuku 后端、31 个工具（`debug` 包默认关闭时可见 27 个）、审批与撤销、`SchemaGuard` / `PathPolicy` 统一校验、`selfcheck` 自检、工具描述分档与 `mimir://tools`、自身运行日志资源 `mimir://logs`、应用内更新。
 
 ---
 

@@ -87,7 +87,7 @@ HTTP 400 + `-32020`。`Mcp-Name` 的非 ASCII 值按规范编码为 `=?base64?<U
 
 分组别名：`readonly`（`readOnly == true`）、`device`（采集/查看设备状态的观测类工具：`diagnose`、`logcat`、`env`、`clock`、`pkg_list`、`app_info`、`screen`、`ui`、`crash`、`perf`、`activity`、`net`）、`dev` / `debug` / `core` / `apps`（对应 `ToolPackage`）、`all`（全部）。未知的工具名/别名保持原行为：不报错、匹配不到任何工具。最终成员与实现见 `ToolRegistry` 与 README「`tools/list` 参数与 `mimir://tools`」。
 
-只读资源：`mimir://self`（自身状态，`application/json`）、`mimir://policy`（批准策略，`application/json`）、`mimir://plan-audit`（plan 审计，`application/json`）、`mimir://tools`（工具完整说明，`text/markdown`）。
+只读资源：`mimir://self`（自身状态，`application/json`）、`mimir://policy`（批准策略，`application/json`）、`mimir://plan-audit`（plan 审计，`application/json`）、`mimir://tools`（工具完整说明，`text/markdown`）、`mimir://logs`（自身运行日志，`application/json`，`params` 支持 `level` / `since_ms` / `limit`）。
 
 ## `server/discover`
 
@@ -133,4 +133,4 @@ App 重启后旧会话失效就会把客户端卡死（0.11.1 修复）。`DELET
 2. 现代请求 400：看错误码——`-32022` 是版本，`-32020` 是头，`-32602` 是 `_meta`。
 3. 现代请求 404 + `-32601`：方法不存在（含已移除的 `ping`）；legacy 下同样错误是 200。
 4. legacy 请求 404 + `-32001`：会话不存在/已过期，重新 `initialize` 即可；客户端应自动重连。
-5. 客户端「连不上」且 curl 手工 `initialize` 正常：先确认它探测到的 discover 没被中间层改坏。
+5. 客户端「连不上」但 curl 手工 `initialize` 正常：先确认它探测到的 discover 没被中间层改坏。
