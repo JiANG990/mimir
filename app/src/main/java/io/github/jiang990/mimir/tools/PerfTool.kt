@@ -31,6 +31,7 @@ object PerfTool : MimirTool {
         "性能采样：mem=PSS/Java/Native/Graphics 关键数字，gfx=总帧数/掉帧数与掉帧率，" +
             "cpu=两次 /proc/<pid>/stat 增量算出的占用率与线程数，threads=线程名列表。" +
             "全部服务端裁剪，输出不超过 8 KiB。"
+    override val shortDescription: String = "采样内存、帧率、CPU 占用与线程信息"
     override val pkg: ToolPackage = ToolPackage.DEBUG
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.PERF)

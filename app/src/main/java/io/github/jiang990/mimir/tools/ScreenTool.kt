@@ -30,6 +30,7 @@ object ScreenTool : MimirTool {
 
     override val name: String = "screen"
     override val description: String = "截取当前屏幕，返回 PNG 文件路径与宽高（不返回 base64）"
+    override val shortDescription: String = "截取当前屏幕并返回 PNG 路径与宽高"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.SCREEN)

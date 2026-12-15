@@ -29,6 +29,7 @@ object CrashTool : MimirTool {
         "汇总崩溃现场：dropbox（持久化崩溃记录，shell 可读）、anr（/data/anr，需 root）、" +
             "tombstone（/data/tombstones，需 root）。每个条目只回时间、异常/原因与堆栈前 40 行，" +
             "总输出不超过 8 KiB，超出会标记 truncated。"
+    override val shortDescription: String = "汇总 dropbox、ANR、tombstone 崩溃现场"
     override val pkg: ToolPackage = ToolPackage.DEBUG
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.CRASH)

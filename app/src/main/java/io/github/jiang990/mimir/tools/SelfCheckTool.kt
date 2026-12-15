@@ -45,6 +45,7 @@ object SelfCheckTool : MimirTool {
         "在工具目录上跑可执行断言，检查 annotations 一致性、schema 完整性、未知参数拒绝、" +
             "结构化错误、file 受保护路径与 settings/job 必填组合。只读、无副作用，不做任何真实操作；" +
             "verbose=true 时返回全部条目，否则只返回失败项与计数。"
+    override val shortDescription: String = "在工具目录上跑只读断言，检查声明与实现是否脱节"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = emptySet()
@@ -610,6 +611,14 @@ object SelfCheckTool : MimirTool {
         val schema = tool.inputSchema()
         val problems = mutableListOf<String>()
         if (tool.description.isBlank()) problems.add("工具 description 为空")
+        if (tool.shortDescription.isBlank()) {
+            problems.add("工具 shortDescription 为空")
+        } else if (tool.shortDescription.length > SHORT_DESCRIPTION_MAX_CHARS) {
+            problems.add(
+                "工具 shortDescription 超过 ${SHORT_DESCRIPTION_MAX_CHARS} 字（${tool.shortDescription.length} 字）：" +
+                    tool.shortDescription,
+            )
+        }
         val type = (schema["type"] as? JsonPrimitive)?.content
         if (type != "object") problems.add("type 不是 object（实际：${type ?: "缺失"}）")
         val properties = schema["properties"] as? JsonObject

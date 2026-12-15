@@ -23,6 +23,7 @@ object InputTool : MimirTool {
 
     override val name: String = "input"
     override val description: String = "注入点击/滑动/ASCII 文本/按键事件；非 ASCII 文本请改用 clipboard_set 工具"
+    override val shortDescription: String = "注入点击、滑动、按键与 ASCII 文本"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.INPUT)

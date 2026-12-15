@@ -26,6 +26,7 @@ object JobTool : MimirTool {
     override val name: String = "job"
     override val description: String =
         "异步执行长命令：start 返回 job_id，status 轮询尾部输出，list 列出全部，kill 强杀；以应用身份运行（非 root）"
+    override val shortDescription: String = "异步执行长命令，支持状态轮询、列表与强杀"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.JOB)

@@ -25,6 +25,7 @@ object PkgListTool : MimirTool {
     override val name: String = "pkg_list"
     override val description: String =
         "只读列出已安装应用（包名、APK 路径、是否系统应用、是否启用、版本名、应用名、是否 del-app 残留）；默认只列第三方"
+    override val shortDescription: String = "列出已安装应用及版本、路径与启用状态"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.PKG)

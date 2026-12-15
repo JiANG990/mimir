@@ -31,6 +31,7 @@ object DiagnoseTool : MimirTool {
             "后端、白名单与令牌配置、最近错误、进程终止原因（am_kill 归类与冻结记录），" +
             "并给出 ok/degraded 结论与问题列表。可选参数 package：额外观测某个外部应用" +
             "（pid、运行时长、线程数、RSS、fd、最近 WARN/ERROR 日志、ANR 记录、APK 版本与签名）。不需要外部探针。"
+    override val shortDescription: String = "查看网关自身运行状态与进程终止原因"
     override val pkg = ToolPackage.CORE
     override val risk = RiskLevel.SAFE
     override val requiredCaps = emptySet<io.github.jiang990.mimir.privilege.Cap>()

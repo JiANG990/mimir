@@ -24,6 +24,7 @@ object SuShellTool : MimirTool {
 
     override val name: String = "su_shell"
     override val description: String = "以 root（uid 0）身份执行 shell 命令，仅 Root 后端可用，危险工具；只读查询请用 shell_ro"
+    override val shortDescription: String = "以 root 身份执行命令，仅 Root 后端可用"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.ROOT_SHELL)

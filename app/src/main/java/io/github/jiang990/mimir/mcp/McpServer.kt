@@ -313,7 +313,7 @@ class McpServer(
         }
     }
 
-    /** 只读资源：`mimir://self`（自身状态）、`mimir://policy`（批准策略）、`mimir://plan-audit`（plan 审计）。 */
+    /** 只读资源：`mimir://self`（自身状态）、`mimir://policy`（批准策略）、`mimir://plan-audit`（plan 审计）、`mimir://tools`（工具完整说明）。 */
     private fun listResources(): JsonElement = buildJsonObject {
         put("resources", buildJsonArray {
             add(buildJsonObject {
@@ -347,23 +347,36 @@ class McpServer(
                 )
                 put("mimeType", "application/json")
             })
+            add(buildJsonObject {
+                put("uri", TOOLS_URI)
+                put("name", "tools")
+                put("title", "工具完整说明")
+                put(
+                    "description",
+                    "全部可见工具的完整 description 与参数 schema 文字版（Markdown）；" +
+                        "tools/list 默认只给 ≤40 字短描述，需要参数细节时读这里。" +
+                        "resources/read 可带可选参数 only（工具名或分组别名数组）过滤，语义与 tools/list 的 only 相同",
+                )
+                put("mimeType", "text/markdown")
+            })
         })
     }
 
     private suspend fun readResource(params: JsonObject): JsonElement {
         val uri = params.stringOrNull("uri")
             ?: throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "resources/read 缺少 uri")
-        val text = when (uri) {
-            SELF_URI -> registry.selfReport().toString()
-            POLICY_URI -> POLICY_TEXT
-            PLAN_AUDIT_URI -> registry.planAuditResource()
+        val (mimeType, text) = when (uri) {
+            SELF_URI -> "application/json" to registry.selfReport().toString()
+            POLICY_URI -> "application/json" to POLICY_TEXT
+            PLAN_AUDIT_URI -> "application/json" to registry.planAuditResource()
+            TOOLS_URI -> "text/markdown" to registry.toolsResource(params)
             else -> throw McpRpcException(RpcErrorCode.INVALID_PARAMS, "未知资源：$uri")
         }
         return buildJsonObject {
             put("contents", buildJsonArray {
                 add(buildJsonObject {
                     put("uri", uri)
-                    put("mimeType", "application/json")
+                    put("mimeType", mimeType)
                     put("text", text)
                 })
             })
@@ -374,6 +387,7 @@ class McpServer(
         const val SELF_URI = "mimir://self"
         const val POLICY_URI = "mimir://policy"
         const val PLAN_AUDIT_URI = "mimir://plan-audit"
+        const val TOOLS_URI = "mimir://tools"
 
         /** 批准策略的机器可读陈述；唯一事实来源仍是 tools/ApprovalPolicy.kt。 */
         private val POLICY_TEXT: String = buildJsonObject {

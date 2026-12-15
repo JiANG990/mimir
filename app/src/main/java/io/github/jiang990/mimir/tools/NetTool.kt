@@ -36,6 +36,7 @@ object NetTool : MimirTool {
             "target=dns DNS 配置（3 秒上限，取不到返回 degraded）、" +
             "target=conns TCP 连接表（ss 不可用时解析 /proc/net/tcp）。" +
             "输出为结构化 JSON，列表已裁剪；conns 裁剪时给出 returned/total 与 full_output_path。"
+    override val shortDescription: String = "读取网卡、路由、DNS 与 TCP 连接表"
     override val pkg: ToolPackage = ToolPackage.APPS
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.NET)

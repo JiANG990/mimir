@@ -169,65 +169,148 @@ class ToolRegistry(
 
     fun find(name: String): MimirTool? = catalog.firstOrNull { it.name == name }
 
-    /** `tools/list` 的 result。 */
     /**
      * 工具清单。
      *
-     * 全量清单（每个工具带完整 inputSchema）在 80+ 个工具时是一份很大的响应，而调用方通常
-     * 只需要「有哪些工具」再做选择。两个可选参数用来省掉这部分开销，语义都在返回的
-     * `list_mode` 里如实标注：
-     * - `compact=true`：省略 inputSchema，description 只留第一句（最多 80 字）；
-     * - `only=["logcat","file"]`：只返回这些名字的工具。
-     * 两者都是本服务的扩展参数，MCP 客户端不传就得到原来的全量清单。
+     * 客户端每轮都会把 tools 数组带进模型请求，完整 description + inputSchema 是持续的 token 成本，
+     * 所以默认返回精简清单：`description` 字段名不变，值换成每个工具的 [MimirTool.shortDescription]
+     * （≤40 字），完整说明与参数细节按需读取 `mimir://tools` 资源。可选扩展参数：
+     * - `verbose=true`：`description` 返回完整说明（默认是短描述）；
+     * - `compact=true`：省略 inputSchema；
+     * - `only=["logcat","file","dev"]`：按工具名与分组别名过滤（可混用）：
+     *   `readonly`（readOnly 工具）、`device`（采集/查看设备状态的工具）、
+     *   `dev` / `debug` / `core` / `apps`（对应能力包）、`all`（全部）。
+     *   未知的名字与旧行为一致：匹配不到任何工具，不报错。
+     * 本次模式如实写在返回的 `list_mode` 里（始终返回）。
      */
     fun listTools(params: JsonObject? = null): JsonObject {
-        val compact = (params?.get("compact") as? JsonPrimitive)?.let {
-            if (it.isString) null else it.content.toBooleanStrictOrNull()
-        } == true
-        val only = (params?.get("only") as? JsonArray)?.mapNotNull {
-            (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()
-        }?.filter { it.isNotEmpty() }?.toSet()
-        val tools = visibleTools().filter { only == null || it.name in only }
+        val compact = boolParam(params, "compact") == true
+        val verbose = boolParam(params, "verbose") == true
+        val only = parseOnly(params)
+        val tools = visibleTools().filter { matchesOnly(it, only) }
         return buildJsonObject {
-        if (compact || only != null) {
             putJsonObject("list_mode") {
+                put("verbose", verbose)
+                put("description_mode", if (verbose) "full" else "short")
                 put("compact", compact)
                 if (only != null) {
                     put("only", buildJsonArray { only.forEach { add(JsonPrimitive(it)) } })
                 }
                 put(
                     "note",
-                    if (compact) "compact 模式省略了 inputSchema，参数别用猜的：对要调的工具单独再要一次清单（不传 compact）"
-                    else "已按 only 过滤；清单其余部分与全量一致",
+                    when {
+                        compact && verbose ->
+                            "verbose 模式返回完整 description，但 compact 仍省略了 inputSchema；参数别用猜的：对要调的工具单独再要一次清单（不传 compact）"
+                        compact ->
+                            "compact 模式省略了 inputSchema；description 为 ≤40 字短描述，完整说明见 mimir://tools"
+                        verbose ->
+                            "verbose 模式返回完整 description；清单其余部分与全量一致"
+                        else ->
+                            "默认精简模式：description 为 ≤40 字短描述，完整说明与参数细节见 mimir://tools（或传 verbose=true、compact=true 进一步精简）"
+                    },
                 )
             }
-        }
-        put("tools", buildJsonArray {
-            tools.forEach { tool ->
-                add(buildJsonObject {
-                    put("name", tool.name)
-                    put("description", if (compact) firstSentence(tool.description, 80) else tool.description)
-                    if (!compact) put("inputSchema", tool.inputSchema())
-                    // 读写分离要由服务端声明，不能靠调用方自律（MCP 2025-06-18 的 annotations）
-                    putJsonObject("annotations") {
-                        put("title", tool.name)
-                        put("readOnlyHint", tool.readOnly)
-                        put("destructiveHint", tool.destructive)
-                        put("idempotentHint", tool.readOnly)
-                        // 联网类工具对外部世界有可观察影响，不能一律 false
-                        put("openWorldHint", io.github.jiang990.mimir.privilege.Cap.NET in tool.requiredCaps)
-                    }
-                })
-            }
-        })
+            put("tools", buildJsonArray {
+                tools.forEach { tool ->
+                    add(buildJsonObject {
+                        put("name", tool.name)
+                        put("description", if (verbose) tool.description else tool.shortDescription)
+                        if (!compact) put("inputSchema", tool.inputSchema())
+                        // 读写分离要由服务端声明，不能靠调用方自律（MCP 2025-06-18 的 annotations）
+                        putJsonObject("annotations") {
+                            put("title", tool.name)
+                            put("readOnlyHint", tool.readOnly)
+                            put("destructiveHint", tool.destructive)
+                            put("idempotentHint", tool.readOnly)
+                            // 联网类工具对外部世界有可观察影响，不能一律 false
+                            put("openWorldHint", io.github.jiang990.mimir.privilege.Cap.NET in tool.requiredCaps)
+                        }
+                    })
+                }
+            })
         }
     }
 
-    /** compact 清单用：只留第一句，避免把整段说明都塞进上下文。 */
-    private fun firstSentence(text: String, maxChars: Int): String {
-        val cut = text.indexOfFirst { it == '。' || it == '.' || it == '；' || it == ';' }
-        val head = if (cut > 0) text.substring(0, cut + 1) else text
-        return if (head.length <= maxChars) head else head.take(maxChars - 1) + "…"
+    /**
+     * `mimir://tools` 资源：全部工具（或按 `only`/分组别名过滤后）的完整说明 + 参数 schema 文字版。
+     * 返回人类可读 Markdown，供模型在需要参数细节时按需读取，替代每轮携带完整描述。
+     * 过滤参数与 [listTools] 的 `only` 同源：`only` 传工具名或分组别名数组。
+     */
+    fun toolsResource(params: JsonObject? = null): String {
+        val only = parseOnly(params)
+        val tools = visibleTools().filter { matchesOnly(it, only) }
+        val sb = StringBuilder()
+        sb.append("# Mimir 工具完整说明\n\n")
+        sb.append("当前可见 ${tools.size} 个工具")
+        if (only != null) sb.append("（only=${only.joinToString(",")}）")
+        sb.append("。`tools/list` 默认只返回 ≤40 字短描述，这里是完整 description 与参数 schema 文字版。\n")
+        tools.forEach { tool ->
+            sb.append("\n## ${tool.name}\n\n")
+            sb.append("- 能力包：${tool.pkg.name.lowercase()}（${tool.pkg.label}）\n")
+            sb.append("- 只读：${if (tool.readOnly) "是" else "否"}\n")
+            sb.append("- 风险：${tool.risk.label}\n")
+            sb.append("- 完整描述：${tool.description.replace("\n", " ")}\n")
+            val schema = runCatching { tool.inputSchema() }.getOrNull()
+            val properties = schema?.get("properties") as? JsonObject
+            val required = (schema?.get("required") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                ?.toSet()
+                .orEmpty()
+            if (properties.isNullOrEmpty()) {
+                sb.append("- 参数：无\n")
+            } else {
+                sb.append("- 参数：\n")
+                properties.forEach { (key, value) ->
+                    val prop = value as? JsonObject
+                    val type = (prop?.get("type") as? JsonPrimitive)?.content ?: "any"
+                    val need = if (key in required) "必填" else "可选"
+                    val enumValues = (prop?.get("enum") as? JsonArray)
+                        ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                        .orEmpty()
+                    val desc = (prop?.get("description") as? JsonPrimitive)?.content?.replace("\n", " ").orEmpty()
+                    sb.append("  - `$key`（$type，$need）")
+                    if (enumValues.isNotEmpty()) sb.append("，可选值：${enumValues.joinToString("/")}")
+                    if (desc.isNotBlank()) sb.append("：$desc")
+                    sb.append("\n")
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun boolParam(params: JsonObject?, key: String): Boolean? {
+        val p = params?.get(key) as? JsonPrimitive ?: return null
+        return if (p.isString) null else p.content.toBooleanStrictOrNull()
+    }
+
+    /** `only` 参数：保留原始顺序去重；未知名字保持旧行为（匹配不到任何工具，不报错）。 */
+    private fun parseOnly(params: JsonObject?): List<String>? {
+        val raw = (params?.get("only") as? JsonArray)?.mapNotNull {
+            (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()
+        }?.filter { it.isNotEmpty() } ?: return null
+        return raw.distinct()
+    }
+
+    /** 分组别名（`only` 可用，大小写不敏感）。 */
+    private fun matchesOnly(tool: MimirTool, only: List<String>?): Boolean {
+        if (only == null) return true
+        return only.any { token ->
+            val alias = token.lowercase()
+            if (alias in GROUP_ALIASES) {
+                when (alias) {
+                    "all" -> true
+                    "readonly" -> tool.readOnly
+                    "device" -> tool.name in DEVICE_GROUP
+                    "dev" -> tool.pkg == ToolPackage.DEV
+                    "debug" -> tool.pkg == ToolPackage.DEBUG
+                    "core" -> tool.pkg == ToolPackage.CORE
+                    "apps" -> tool.pkg == ToolPackage.APPS
+                    else -> false
+                }
+            } else {
+                tool.name == token
+            }
+        }
     }
 
     /**
@@ -656,5 +739,28 @@ class ToolRegistry(
     companion object {
         /** design.md §3：v1 工具都是短任务，上限 30s。 */
         const val TOOL_TIMEOUT_MS = 120_000L
+
+        /** `only` 支持的分组别名（与工具名混用）。 */
+        val GROUP_ALIASES: Set<String> =
+            setOf("readonly", "device", "dev", "debug", "core", "apps", "all")
+
+        /**
+         * `device` 分组：采集/查看设备状态的观测类工具（只读语义，不改变设备状态）。
+         * 名单是显式清单，新增观测类工具时在此登记；文档 README 同步列出。
+         */
+        val DEVICE_GROUP: Set<String> = setOf(
+            "diagnose",
+            "logcat",
+            "env",
+            "clock",
+            "pkg_list",
+            "app_info",
+            "screen",
+            "ui",
+            "crash",
+            "perf",
+            "activity",
+            "net",
+        )
     }
 }

@@ -31,6 +31,7 @@ object ClipboardGetTool : MimirTool {
     override val name: String = "clipboard_get"
     override val description: String =
         "读取当前剪贴板文本（Android 10+ 仅前台应用可读，后台调用会返回明确错误）"
+    override val shortDescription: String = "读取当前剪贴板文本"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.CLIPBOARD)
@@ -56,6 +57,7 @@ object ClipboardSetTool : MimirTool {
     override val name: String = "clipboard_set"
     override val description: String =
         "写入剪贴板文本（支持中文与表情，可再配合 input keyevent 279 粘贴）；会覆盖原内容，需批准"
+    override val shortDescription: String = "写入剪贴板文本，会覆盖原内容"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.CLIPBOARD)

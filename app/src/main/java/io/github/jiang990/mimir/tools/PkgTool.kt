@@ -35,6 +35,7 @@ object PkgTool : MimirTool {
     override val name: String = "pkg_manage"
     override val description: String =
         "应用包管理（会改变设备状态）：安装 APK（本地路径或 URL）、卸载、停止、禁用、启用；clear=true 会擦除应用数据"
+    override val shortDescription: String = "安装、卸载、启停、禁用应用或清除数据"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.PKG)

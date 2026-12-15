@@ -24,6 +24,7 @@ object ActivityTool : MimirTool {
     override val description: String =
         "查看前台状态：top=当前/上一个 Activity 行，windows=可见窗口名列表，" +
             "focus=当前焦点窗口与焦点应用（含输入法目标）。只回裁剪后的关键行。"
+    override val shortDescription: String = "查看前台 Activity、可见窗口与焦点窗口"
     override val pkg: ToolPackage = ToolPackage.DEBUG
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.ACTIVITY)

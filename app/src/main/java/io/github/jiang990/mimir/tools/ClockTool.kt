@@ -25,6 +25,7 @@ object ClockTool : MimirTool {
     override val name: String = "clock"
     override val description: String =
         "返回设备时区、当前 epoch 毫秒、UTC 可读时间、时区偏移与开机时长；跨机时间对齐时以本值为基线"
+    override val shortDescription: String = "读取设备时区与当前时间，用于跨机对齐"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = emptySet()

@@ -23,6 +23,7 @@ object UiTool : MimirTool {
     override val name: String = "ui"
     override val description: String =
         "uiautomator dump 出当前界面的 XML 节点树（压缩空白、64 KiB 上限），便于按 resource-id 定位"
+    override val shortDescription: String = "导出当前界面节点树，便于按 resource-id 定位"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.UI_DUMP)

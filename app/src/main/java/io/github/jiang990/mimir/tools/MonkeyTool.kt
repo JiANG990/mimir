@@ -31,6 +31,7 @@ object MonkeyTool : MimirTool {
     override val description: String =
         "在指定应用上跑 monkey 随机事件（默认 300 次、节流 200ms），返回是否崩溃、崩溃摘要与可复现 seed。" +
             "拒绝系统应用；events 上限 1000；dangerous 工具。"
+    override val shortDescription: String = "对指定应用跑随机事件并给出崩溃摘要"
     override val pkg: ToolPackage = ToolPackage.DEBUG
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.MONKEY)

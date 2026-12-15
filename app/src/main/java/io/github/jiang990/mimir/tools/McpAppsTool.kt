@@ -35,6 +35,7 @@ object McpAppsTool : MimirTool {
             "op=list（默认）列出端点摘要；传 package 才读取该 App，不传则说明全量扫描代价过高并返回空列表。" +
             "op=read 必须传 package，返回 schema/name/collected_at_ms/stale_ms/data/bytes。" +
             "文件不存在、解析失败、schema 非 1、超过 256 KiB 时给出对应 code/reason；从不写入任何文件。"
+    override val shortDescription: String = "读取被调试 App 登记的结构化端点文件"
     override val pkg: ToolPackage = ToolPackage.APPS
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.MCP_APPS)

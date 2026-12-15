@@ -45,6 +45,7 @@ object PlanTool : MimirTool {
         "计划授权（实验功能，默认关闭）：把多条操作合成一份清单整份批准一次。" +
             "submit 提交清单并签发 plan 令牌（不执行）；apply 带 confirm 按顺序执行，失败即中止；" +
             "status 查看进度。状态只保存在进程内，网关重启即失效"
+    override val shortDescription: String = "把小步操作合成清单整份批准后顺序执行"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = emptySet()

@@ -50,6 +50,7 @@ object UpdateTool : MimirTool {
             "App 侧兜底：静默安装默认关闭（关闭时拉起系统安装器由用户确认）；" +
             "签名与已装版本不一致拒绝 install（update_signature_mismatch）；" +
             "缓存包版本不高于已装版本返回 already_latest；auto_update 仅自动下载，不自动安装"
+    override val shortDescription: String = "查询、下载与安装应用更新，安装需审批"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.NET)

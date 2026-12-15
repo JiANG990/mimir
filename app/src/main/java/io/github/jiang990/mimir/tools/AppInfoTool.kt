@@ -27,6 +27,7 @@ object AppInfoTool : MimirTool {
     override val name: String = "app_info"
     override val description: String =
         "查询某个包的 versionName/versionCode、首装与更新时间、min/target SDK、ABI、签名 sha256、权限与是否系统应用"
+    override val shortDescription: String = "查询指定应用的版本、签名、权限与 ABI"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.APP_INFO)

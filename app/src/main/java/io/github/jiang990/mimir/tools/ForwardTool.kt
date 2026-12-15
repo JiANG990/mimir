@@ -35,6 +35,7 @@ object ForwardTool : MimirTool {
     override val description: String =
         "端口转发：在设备侧建立 TCP 代理（socat）；默认仅监听 127.0.0.1，allow_lan=true 才会对局域网开放。" +
             "list=列本机监听端口与已建转发 / add=建转发（需设备上有 socat）/ remove=按 local 端口删除转发"
+    override val shortDescription: String = "管理设备侧 TCP 端口转发（需 socat）"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.FORWARD)

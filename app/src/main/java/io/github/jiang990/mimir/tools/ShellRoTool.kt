@@ -27,6 +27,7 @@ object ShellRoTool : MimirTool {
     override val name: String = "shell_ro"
     override val description: String =
         "只读查询：服务端白名单校验后执行（不允许 ; & | > < ` $ ( ) 换行与状态改写子命令），无需批准"
+    override val shortDescription: String = "白名单校验后执行只读查询命令，无需批准"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.SHELL)

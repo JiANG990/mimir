@@ -31,6 +31,7 @@ object FileTool : MimirTool {
     override val description: String =
         "文件操作（走特权通道，与 shell 同身份）：read/write/list/stat/delete。路径不存在、权限不足、" +
             "目标不是目录会返回不同的错误码；删除系统关键目录会被 protected_path 拦下"
+    override val shortDescription: String = "读写、列目录、查看与删除设备文件"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.FILE)

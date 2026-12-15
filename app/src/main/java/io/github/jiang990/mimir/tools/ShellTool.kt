@@ -27,6 +27,7 @@ object ShellTool : MimirTool {
     override val name: String = "shell"
     override val description: String =
         "以当前特权后端身份执行 shell 命令（Root=uid 0 / Shizuku=uid 2000），危险工具；只读查询请用 shell_ro"
+    override val shortDescription: String = "以特权后端身份执行任意命令（危险）"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.DANGEROUS
     override val requiredCaps: Set<Cap> = setOf(Cap.SHELL)

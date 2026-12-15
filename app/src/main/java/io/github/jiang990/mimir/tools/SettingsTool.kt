@@ -21,6 +21,7 @@ object SettingsTool : MimirTool {
 
     override val name: String = "settings"
     override val description: String = "读取或写入 Android settings（system/secure/global 三个命名空间）"
+    override val shortDescription: String = "读改系统设置项（system/secure/global）"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.SETTINGS)

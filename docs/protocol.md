@@ -75,6 +75,20 @@ HTTP 400 + `-32020`。`Mcp-Name` 的非 ASCII 值按规范编码为 `=?base64?<U
 `tools/list`、`resources/list`、`resources/read` 还带 `ttlMs` 与 `cacheScope`（当前恒为
 `0` / `private`，表示不缓存）。
 
+## `tools/list` 扩展参数与资源
+
+`tools/list` 默认返回精简清单：`description` 字段名不变，值为每个工具 ≤40 字的中文短描述；完整说明与参数 schema 文字版由只读资源 `mimir://tools` 提供（Markdown，`resources/read` 可带 `params.only` 过滤）。返回里的 `list_mode` 始终存在，含 `verbose`、`description_mode`（`short` / `full`）、`compact`、`only` 与说明。这些参数是本服务的扩展，MCP 客户端不传仍能正常使用。
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `verbose` | boolean | `true` 时 `description` 返回完整说明；默认短描述 |
+| `compact` | boolean | `true` 时省略 `inputSchema` |
+| `only` | string[] | 按工具名或分组别名过滤，可混用 |
+
+分组别名：`readonly`（`readOnly == true`）、`device`（采集/查看设备状态的观测类工具：`diagnose`、`logcat`、`env`、`clock`、`pkg_list`、`app_info`、`screen`、`ui`、`crash`、`perf`、`activity`、`net`）、`dev` / `debug` / `core` / `apps`（对应 `ToolPackage`）、`all`（全部）。未知的工具名/别名保持原行为：不报错、匹配不到任何工具。最终成员与实现见 `ToolRegistry` 与 README「`tools/list` 参数与 `mimir://tools`」。
+
+只读资源：`mimir://self`（自身状态，`application/json`）、`mimir://policy`（批准策略，`application/json`）、`mimir://plan-audit`（plan 审计，`application/json`）、`mimir://tools`（工具完整说明，`text/markdown`）。
+
 ## `server/discover`
 
 现代客户端的连接探测（无会话、无副作用），也是 2026-07-28 的必备方法：

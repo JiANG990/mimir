@@ -24,6 +24,7 @@ object UndoTool : MimirTool {
         "查看/执行撤销点：list 列出仍可回滚的操作（含 undo_id、过期时间、是否真的可回滚），" +
             "apply 按 undo_id 还原（file 写/删、settings put、pkg disable）；" +
             "uninstall / pm clear 这类本就没有回滚路径的操作会标 reversible:false"
+    override val shortDescription: String = "列出可回滚操作并按 ID 还原"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.FILE)

@@ -20,6 +20,7 @@ object EnvTool : MimirTool {
     override val name: String = "env"
     override val description: String =
         "返回 SDK 版本、ABI、屏幕宽高与密度、locale、机型、厂商、产品名、build id、Java VM 与开机时长，无参数"
+    override val shortDescription: String = "读取 SDK、ABI、屏幕密度、机型等环境信息"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.ENV)

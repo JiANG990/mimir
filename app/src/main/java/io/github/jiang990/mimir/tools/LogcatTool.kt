@@ -46,6 +46,7 @@ object LogcatTool : MimirTool {
     override val name: String = "logcat"
     override val description: String =
         "读取最近 logcat 日志；支持关键字 / 级别 / 按 pid 过滤、游标增量读取与崩溃聚合，安全工具"
+    override val shortDescription: String = "读取最近日志，支持过滤、游标增量与崩溃聚合"
     override val pkg: ToolPackage = ToolPackage.CORE
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.SHELL, Cap.LOGCAT)

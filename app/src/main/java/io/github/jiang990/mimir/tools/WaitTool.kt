@@ -44,6 +44,7 @@ object WaitTool : MimirTool {
             "{matched,elapsed_ms,detail}，超时返回 error。受网关单次调用 30s 上限约束，实际最长等待约 25s。" +
             "重要限制：本工具由 MCP 服务端执行，所以 gateway_alive 只在「服务端仍能处理本次请求、而网关状态刚恢复」" +
             "时才有用；客户端自己已被系统冻结/断链时根本发不出这个请求，此时只能由客户端重试。它不能解决所有连不上问题。"
+    override val shortDescription: String = "轮询等待端口、包、日志或网关恢复"
     override val pkg: ToolPackage = ToolPackage.APPS
     override val risk: RiskLevel = RiskLevel.SAFE
     override val requiredCaps: Set<Cap> = setOf(Cap.WAIT)

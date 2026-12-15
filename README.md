@@ -137,6 +137,33 @@ legacy 客户端仍可走 `initialize`：响应头返回 `Mcp-Session-Id`，后�
 | `wait` | 轮询等待端口 / 包 / 日志正则 / 网关 accept 恢复，命中即返回 | safe |
 | `mcp_apps` | 列出已登记的 App MCP 端点；代理路由尚未提供，现返回空列表与说明 | sensitive |
 
+### `tools/list` 参数与 `mimir://tools`
+
+客户端每轮都会把 tools 数组带进模型请求，所以 `tools/list` 默认只返回 ≤40 字的中文短描述（字段名仍是 `description`，客户端无需改动）；完整说明与参数细节按需读取只读资源 `mimir://tools`。返回里的 `list_mode` 始终存在，如实标注本次模式（`verbose`、`description_mode`、`compact`、`only`）。
+
+| 参数 | 取值 | 作用 |
+|---|---|---|
+| 默认（不传） | — | `description` 为短描述，仍带完整 `inputSchema` |
+| `verbose` | `true` | `description` 返回完整说明（不再截短） |
+| `compact` | `true` | 省略 `inputSchema`（可与 `verbose` 同时使用） |
+| `only` | 字符串数组 | 按工具名或分组别名过滤，可混用 |
+
+`only` 分组别名（大小写不敏感，可与工具名混用）：
+
+| 别名 | 含义 | 当前成员（示例，按实现动态判定） |
+|---|---|---|
+| `readonly` | `readOnly == true` 的工具 | `diagnose`、`selfcheck`、`logcat`、`shell_ro`、`pkg_list`、`env`、`clock`、`app_info`、`clipboard_get`、`net`、`wait`、`mcp_apps` |
+| `device` | 采集/查看设备状态的观测类工具 | `diagnose`、`logcat`、`env`、`clock`、`pkg_list`、`app_info`、`screen`、`ui`、`crash`、`perf`、`activity`、`net` |
+| `dev` | `ToolPackage.DEV` 包 | `file`、`settings`、`su_shell`、`download`、`ui`、`env`、`job`、`clipboard_get`、`clipboard_set`、`undo`、`app_info`、`forward`、`update`、`plan` |
+| `debug` | `ToolPackage.DEBUG` 包 | `crash`、`perf`、`activity`、`monkey` |
+| `core` | `ToolPackage.CORE` 包 | `diagnose`、`selfcheck`、`shell`、`shell_ro`、`logcat`、`pkg_list`、`pkg_manage`、`screen`、`input`、`clock` |
+| `apps` | `ToolPackage.APPS` 包 | `net`、`wait`、`mcp_apps` |
+| `all` | 全部可见工具（等价于不传） | — |
+
+`only` 里未知的**工具名或分组名**不会报错，也不会匹配任何工具（沿用既有行为）：只传未知名字时返回空列表，混入已知名字时只返回命中的工具；`list_mode.only` 原样回显传入的名字。
+
+`mimir://tools`（只读，`text/markdown`）：列出全部可见工具的完整 `description`、能力包、是否只读、风险等级，以及每个参数的名字/类型/必填/可选值/说明。`resources/read` 可带 `params.only`（与 `tools/list` 的 `only` 同语义，支持分组别名）只读取子集。
+
 ## 安全模型
 
 - **网段白名单**：只认 TCP 对端地址，`X-Forwarded-For` / `X-Real-IP` 完全不参与判定；未命中返回 403 且无响应体。

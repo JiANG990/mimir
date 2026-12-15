@@ -17,6 +17,16 @@ enum class ToolPackage(val label: String) {
     APPS("架构补充"),
 }
 
+/** 短描述长度上限（字符数）。 */
+const val SHORT_DESCRIPTION_MAX_CHARS = 40
+
+/** 取第一句并截到 [maxChars] 内；`shortDescription` 的默认实现与旧 compact 逻辑共用。 */
+internal fun shortDescriptionOf(text: String, maxChars: Int = SHORT_DESCRIPTION_MAX_CHARS): String {
+    val cut = text.indexOfFirst { it == '。' || it == '.' || it == '；' || it == ';' }
+    val head = if (cut > 0) text.substring(0, cut + 1) else text
+    return if (head.length <= maxChars) head else head.take(maxChars - 1) + "…"
+}
+
 /** 工具风险分级（design.md §4.4），dangerous 默认关闭（M1 由能力包开关近似实现）。 */
 enum class RiskLevel(val label: String) {
     SAFE("safe"),
@@ -82,7 +92,19 @@ class ToolContext(
  */
 interface MimirTool {
     val name: String
+
+    /** 完整说明，供 `mimir://tools` 资源与 `tools/list?verbose=true` 使用。 */
     val description: String
+
+    /**
+     * 短描述（≤40 字），`tools/list` 默认返回的就是它：客户端每轮都把 tools 数组带进模型请求，
+     * 完整说明是每轮都在付的 token 成本，详细参数留给需要时再读 `mimir://tools`。
+     *
+     * 默认取 [description] 第一句并截断到 40 字；实现类应显式覆盖成一句准确的中文短句。
+     */
+    val shortDescription: String
+        get() = shortDescriptionOf(description, SHORT_DESCRIPTION_MAX_CHARS)
+
     val pkg: ToolPackage
     val risk: RiskLevel
     val requiredCaps: Set<Cap>

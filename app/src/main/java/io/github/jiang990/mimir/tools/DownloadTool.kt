@@ -30,6 +30,7 @@ object DownloadTool : MimirTool {
     override val description: String =
         "从 http(s) URL 下载文件（上限 200 MiB，可校验 sha256）到指定路径或应用缓存目录，" +
             "用于拉 CI 产物；不指定 path 时按 Content-Disposition / URL 末段取名并补齐扩展名"
+    override val shortDescription: String = "从 http(s) 链接下载文件到设备，可校验 sha256"
     override val pkg: ToolPackage = ToolPackage.DEV
     override val risk: RiskLevel = RiskLevel.SENSITIVE
     override val requiredCaps: Set<Cap> = setOf(Cap.DOWNLOAD)
