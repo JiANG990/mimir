@@ -1,0 +1,177 @@
+{
+  "identifier": "jiang990-mimir",
+  "name": "Mimir",
+  "version": "0.11.5",
+  "description": "Android whole-device MCP gateway: a local Streamable HTTP MCP server on your phone exposing 31 tools — shell (Root/Shizuku), logcat, package management, screen capture, UI tree, files, settings, clipboard, network, crash dumps and self-update — with approval tokens, undo, schema & path guards. Lets AI agents close the install → run → inspect → fix loop on a real Android device.",
+  "author": "JiANG990",
+  "authorUrl": "https://github.com/JiANG990",
+  "homepage": "https://github.com/JiANG990/mimir",
+  "icon": "https://github.com/JiANG990.png",
+  "tags": [
+    "ai-agent",
+    "ai-agents",
+    "android",
+    "automation",
+    "debugging",
+    "kotlin",
+    "llm",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "root",
+    "shizuku"
+  ],
+  "tools": [
+    {
+      "name": "activity",
+      "description": "查看前台状态：top=当前/上一个 Activity 行，windows=可见窗口名列表，focus=当前焦点窗口与焦点应用（含输入法目标）。只回裁剪后的关键行。"
+    },
+    {
+      "name": "app_info",
+      "description": "查询某个包的 versionName/versionCode、首装与更新时间、min/target SDK、ABI、签名 sha256、权限与是否系统应用"
+    },
+    {
+      "name": "clipboard_get",
+      "description": "读取当前剪贴板文本（Android 10+ 仅前台应用可读，后台调用会返回明确错误）"
+    },
+    {
+      "name": "clipboard_set",
+      "description": "写入剪贴板文本（支持中文与表情，可再配合 input keyevent 279 粘贴）；会覆盖原内容，需批准"
+    },
+    {
+      "name": "clock",
+      "description": "返回设备时区、当前 epoch 毫秒、UTC 可读时间、时区偏移与开机时长；跨机时间对齐时以本值为基线"
+    },
+    {
+      "name": "crash",
+      "description": "汇总崩溃现场：dropbox（持久化崩溃记录，shell 可读）、anr（/data/anr，需 root）、tombstone（/data/tombstones，需 root）。每个条目只回时间、异常/原因与堆栈前 40 行，总输出不超过 8 KiB，超出会标记 truncated。"
+    },
+    {
+      "name": "diagnose",
+      "description": "读取 Mimir 自身的运行状态：监听地址、accept 线程是否在转、最近一次接入、累计连接/调用、后端、白名单与令牌配置、最近错误、进程终止原因（am_kill 归类与冻结记录），并给出 ok/degraded 结论与问题列表。可选参数 package：额外观测某个外部应用（pid、运行时长、线程数、RSS、fd、最近 WARN/ERROR 日志、ANR 记录、APK 版本与签名）。不需要外部探针。"
+    },
+    {
+      "name": "download",
+      "description": "从 http(s) URL 下载文件（上限 200 MiB，可校验 sha256）到指定路径或应用缓存目录，用于拉 CI 产物；不指定 path 时按 Content-Disposition / URL 末段取名并补齐扩展名"
+    },
+    {
+      "name": "env",
+      "description": "返回 SDK 版本、ABI、屏幕宽高与密度、locale、机型、厂商、产品名、build id、Java VM 与开机时长，无参数"
+    },
+    {
+      "name": "file",
+      "description": "文件操作（走特权通道，与 shell 同身份）：read/write/list/stat/delete。路径不存在、权限不足、目标不是目录会返回不同的错误码；删除系统关键目录会被 protected_path 拦下"
+    },
+    {
+      "name": "forward",
+      "description": "端口转发：在设备侧建立 TCP 代理（socat）；默认仅监听 127.0.0.1，allow_lan=true 才会对局域网开放。list=列本机监听端口与已建转发 / add=建转发（需设备上有 socat）/ remove=按 local 端口删除转发"
+    },
+    {
+      "name": "input",
+      "description": "注入点击/滑动/ASCII 文本/按键事件；非 ASCII 文本请改用 clipboard_set 工具"
+    },
+    {
+      "name": "job",
+      "description": "异步执行长命令：start 返回 job_id，status 轮询尾部输出，list 列出全部，kill 强杀；以应用身份运行（非 root）"
+    },
+    {
+      "name": "logcat",
+      "description": "读取最近 logcat 日志；支持关键字 / 级别 / 按 pid 过滤、游标增量读取与崩溃聚合，安全工具"
+    },
+    {
+      "name": "mcp_apps",
+      "description": "读取被调试 App 自己写的结构化端点文件 /data/data/<pkg>/files/mimir_state.json（只读）。op=list（默认）列出端点摘要；传 package 才读取该 App，不传则说明全量扫描代价过高并返回空列表。op=read 必须传 package，返回 schema/name/collected_at_ms/stale_ms/data/bytes。文件不存在、解析失败、schema 非 1、超过 256 KiB 时给出对应 code/reason；从不写入任何文件。"
+    },
+    {
+      "name": "monkey",
+      "description": "在指定应用上跑 monkey 随机事件（默认 300 次、节流 200ms），返回是否崩溃、崩溃摘要与可复现 seed。拒绝系统应用；events 上限 1000；dangerous 工具。"
+    },
+    {
+      "name": "net",
+      "description": "读取系统网络事实，只读。参数 target 四选一：target=links 网卡列表（含 tun0/utun 是否存在）、target=routes 路由表、target=dns DNS 配置（3 秒上限，取不到返回 degraded）、target=conns TCP 连接表（ss 不可用时解析 /proc/net/tcp）。输出为结构化 JSON，列表已裁剪；conns 裁剪时给出 returned/total 与 full_output_path。"
+    },
+    {
+      "name": "perf",
+      "description": "性能采样：mem=PSS/Java/Native/Graphics 关键数字，gfx=总帧数/掉帧数与掉帧率，cpu=两次 /proc/<pid>/stat 增量算出的占用率与线程数，threads=线程名列表。全部服务端裁剪，输出不超过 8 KiB。"
+    },
+    {
+      "name": "pkg_list",
+      "description": "只读列出已安装应用（包名、APK 路径、是否系统应用、是否启用、版本名、应用名、是否 del-app 残留）；默认只列第三方"
+    },
+    {
+      "name": "pkg_manage",
+      "description": "应用包管理（会改变设备状态）：安装 APK（本地路径或 URL）、卸载、停止、禁用、启用；clear=true 会擦除应用数据"
+    },
+    {
+      "name": "plan",
+      "description": "计划授权（实验功能，默认关闭）：把多条操作合成一份清单整份批准一次。submit 提交清单并签发 plan 令牌（不执行）；apply 带 confirm 按顺序执行，失败即中止；status 查看进度。状态只保存在进程内，网关重启即失效"
+    },
+    {
+      "name": "screen",
+      "description": "截取当前屏幕，返回 PNG 文件路径与宽高（不返回 base64）"
+    },
+    {
+      "name": "selfcheck",
+      "description": "在工具目录上跑可执行断言，检查 annotations 一致性、schema 完整性、未知参数拒绝、结构化错误、file 受保护路径与 settings/job 必填组合。只读、无副作用，不做任何真实操作；verbose=true 时返回全部条目，否则只返回失败项与计数。"
+    },
+    {
+      "name": "settings",
+      "description": "读取或写入 Android settings（system/secure/global 三个命名空间）"
+    },
+    {
+      "name": "shell_ro",
+      "description": "只读查询：服务端白名单校验后执行（不允许 ; & | > < ` $ ( ) 换行与状态改写子命令），无需批准"
+    },
+    {
+      "name": "shell",
+      "description": "以当前特权后端身份执行 shell 命令（Root=uid 0 / Shizuku=uid 2000），危险工具；只读查询请用 shell_ro"
+    },
+    {
+      "name": "su_shell",
+      "description": "以 root（uid 0）身份执行 shell 命令，仅 Root 后端可用，危险工具；只读查询请用 shell_ro"
+    },
+    {
+      "name": "ui",
+      "description": "uiautomator dump 出当前界面的 XML 节点树（压缩空白、64 KiB 上限），便于按 resource-id 定位"
+    },
+    {
+      "name": "undo",
+      "description": "查看/执行撤销点：list 列出仍可回滚的操作（含 undo_id、过期时间、是否真的可回滚），apply 按 undo_id 还原（file 写/删、settings put、pkg disable）；uninstall / pm clear 这类本就没有回滚路径的操作会标 reversible:false"
+    },
+    {
+      "name": "update",
+      "description": "查询/执行应用自更新。流程（调用方掌握控制权）：① check 只查询最新 Release，不下载；② download 只下载不安装，不签发批准令牌，返回 path/bytes/version_name/sha256/signer_sha256/signer_matches_installed/artifact_digest；③ 调用方用独立通道自行计算哈希核对；④ install 需要审批，卡片绑定的 target_digest 与 download 返回的 artifact_digest 同源，确认前会复算，文件被替换返回 update_artifact_changed。App 侧兜底：静默安装默认关闭（关闭时拉起系统安装器由用户确认）；签名与已装版本不一致拒绝 install（update_signature_mismatch）；缓存包版本不高于已装版本返回 already_latest；auto_update 仅自动下载，不自动安装"
+    },
+    {
+      "name": "wait",
+      "description": "轮询等待条件成立：port:<端口>（ss -ltn 监听表）、package:<包名>（pm list packages）、log:<正则>（锚定本次调用时刻，只认调用之后写入的日志；每轮读取最近 $LOG_WINDOW_LINES 行并按时间戳过滤）、gateway_alive（读服务端 GatewayState：running 且 accept 线程存活，且最近 ${GATEWAY_ALIVE_WINDOW_MS / 1000}s 内有过 accept）。每 500ms 轮询一次，命中即返回 {matched,elapsed_ms,detail}，超时返回 error。受网关单次调用 30s 上限约束，实际最长等待约 25s。重要限制：本工具由 MCP 服务端执行，所以 gateway_alive 只在「服务端仍能处理本次请求、而网关状态刚恢复」时才有用；客户端自己已被系统冻结/断链时根本发不出这个请求，此时只能由客户端重试。它不能解决所有连不上问题。"
+    }
+  ],
+  "resources": [
+    {
+      "uri": "mimir://self",
+      "name": "self",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "mimir://policy",
+      "name": "policy",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "mimir://plan-audit",
+      "name": "plan-audit",
+      "mimeType": "application/json"
+    },
+    {
+      "uri": "mimir://tools",
+      "name": "tools",
+      "mimeType": "text/markdown"
+    },
+    {
+      "uri": "mimir://logs",
+      "name": "logs",
+      "mimeType": "application/json"
+    }
+  ]
+}
