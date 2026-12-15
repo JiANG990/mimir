@@ -76,6 +76,7 @@ jobs:
           构建自 ${GITHUB_SHA:0:7}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "$TAG" --notes "$NOTES"
           else
             gh release create "$TAG" "$APK" --title "$TAG" --notes "$NOTES"
           fi
